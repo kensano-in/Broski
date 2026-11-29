@@ -1,4 +1,6 @@
-package com.verlyn.audio
+package com.verlyn.audio.smart
+
+import com.verlyn.audio.service.VerlynConnectionService
 
 import android.app.Activity
 import android.content.Context
@@ -44,6 +46,21 @@ private class VerlynVoiceInteractionSession(private val appContext: Context) : V
 
 /** Single entry point shared by the assistant session and legacy activity fallback. */
 object CommandModeController {
+    enum class State { IDLE, COMMAND_WINDOW, EQ_SCROLL_MODE }
+
+    fun enterCommandWindow(current: State): State =
+        if (current == State.IDLE) State.COMMAND_WINDOW else current
+
+    fun enterEqScrollMode(current: State): State =
+        if (current == State.COMMAND_WINDOW) State.EQ_SCROLL_MODE else current
+
+    fun exit(current: State): State = State.IDLE
+
+    fun isVolumeLocked(state: State): Boolean = state != State.IDLE
+
+    fun restoreVolume(savedVolume: Int, maxVolume: Int): Int? =
+        if (savedVolume < 0 || maxVolume < 0) null else savedVolume.coerceIn(0, maxVolume)
+
     fun onAssistTriggered(context: Context) {
         runCatching {
             ContextCompat.startForegroundService(

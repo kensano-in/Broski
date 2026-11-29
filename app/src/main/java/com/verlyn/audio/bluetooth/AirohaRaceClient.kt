@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.bluetooth
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
@@ -29,6 +29,32 @@ data class AirohaRaceState(
 )
 
 /** One at-a-time RACE transport. Each endpoint gets a hard four-second connect watchdog. */
+object AirohaRaceProtocol {
+    private val modes = mapOf(
+        "ANC" to byteArrayOf(0x00, 0x0A, 0x01),
+        "Ambient Aware" to byteArrayOf(0x00, 0x0A, 0x0A),
+        "TalkThru" to byteArrayOf(0x00, 0x0A, 0x09),
+        "Off" to byteArrayOf(0x00, 0x0B)
+    )
+    fun noiseFrame(mode: String): ByteArray =
+        buildRequest(0x0E06, modes[mode] ?: throw IllegalArgumentException("Unsupported noise mode: $mode"))
+    fun powerOffFrame(): ByteArray = buildRequest(0x1101, byteArrayOf(0x18, 0x00))
+    fun buildRequest(opcode: Int, payload: ByteArray): ByteArray {
+        require(opcode in 0..0xFFFF)
+        require(payload.size <= 0xFFFF - 2)
+        val length = payload.size + 2
+        return ByteArray(6 + payload.size).also { frame ->
+            frame[0] = 0x05
+            frame[1] = 0x5A
+            frame[2] = (length and 0xFF).toByte()
+            frame[3] = ((length shr 8) and 0xFF).toByte()
+            frame[4] = (opcode and 0xFF).toByte()
+            frame[5] = ((opcode shr 8) and 0xFF).toByte()
+            payload.copyInto(frame, 6)
+        }
+    }
+}
+
 class AirohaRaceClient(
     private val bluetoothAdapter: BluetoothAdapter?,
     private val onLog: (String) -> Unit
@@ -245,16 +271,12 @@ class AirohaRaceClient(
 
     @SuppressLint("MissingPermission")
     private fun socketCandidates(device: BluetoothDevice): List<SocketCandidate> = listOf(
-        SocketCandidate("Airoha RACE SDP UUID " + AIROHA_SDP_RACE_UUID + " · secure") { device.createRfcommSocketToServiceRecord(AIROHA_SDP_RACE_UUID) },
-        SocketCandidate("Airoha RACE SDP UUID " + AIROHA_SDP_RACE_UUID + " · insecure") { device.createInsecureRfcommSocketToServiceRecord(AIROHA_SDP_RACE_UUID) },
-        SocketCandidate("RFCOMM channel 21 · insecure") { createChannelSocket(device, true) },
-        SocketCandidate("RFCOMM channel 21 · secure") { createChannelSocket(device, false) },
-        SocketCandidate("RACE RFCOMM UUID " + RACE_UUID + " · secure") { device.createRfcommSocketToServiceRecord(RACE_UUID) },
-        SocketCandidate("RACE RFCOMM UUID " + RACE_UUID + " · insecure") { device.createInsecureRfcommSocketToServiceRecord(RACE_UUID) },
-        SocketCandidate("JBL Vendor SPP " + JBL_VENDOR_UUID + " · secure") { device.createRfcommSocketToServiceRecord(JBL_VENDOR_UUID) },
-        SocketCandidate("JBL Vendor SPP " + JBL_VENDOR_UUID + " · insecure") { device.createInsecureRfcommSocketToServiceRecord(JBL_VENDOR_UUID) },
-        SocketCandidate("Harman Classic SPP " + HARMAN_CLASSIC_SPP_UUID + " · secure") { device.createRfcommSocketToServiceRecord(HARMAN_CLASSIC_SPP_UUID) },
-        SocketCandidate("Harman Classic SPP " + HARMAN_CLASSIC_SPP_UUID + " · insecure") { device.createInsecureRfcommSocketToServiceRecord(HARMAN_CLASSIC_SPP_UUID) }
+        SocketCandidate("Airoha RACE UUID " + RACE_UUID + " · secure") { device.createRfcommSocketToServiceRecord(RACE_UUID) },
+        SocketCandidate("Airoha RACE UUID " + RACE_UUID + " · insecure") { device.createInsecureRfcommSocketToServiceRecord(RACE_UUID) },
+        SocketCandidate("Airoha SDP RACE UUID " + AIROHA_SDP_RACE_UUID + " · secure") { device.createRfcommSocketToServiceRecord(AIROHA_SDP_RACE_UUID) },
+        SocketCandidate("Airoha SDP RACE UUID " + AIROHA_SDP_RACE_UUID + " · insecure") { device.createInsecureRfcommSocketToServiceRecord(AIROHA_SDP_RACE_UUID) },
+        SocketCandidate("JBL vendor UUID " + JBL_VENDOR_UUID + " · secure") { device.createRfcommSocketToServiceRecord(JBL_VENDOR_UUID) },
+        SocketCandidate("JBL vendor UUID " + JBL_VENDOR_UUID + " · insecure") { device.createInsecureRfcommSocketToServiceRecord(JBL_VENDOR_UUID) }
     )
 
     @SuppressLint("MissingPermission")
@@ -281,12 +303,6 @@ class AirohaRaceClient(
     }
 
     @SuppressLint("MissingPermission")
-    private fun createChannelSocket(device: BluetoothDevice, insecure: Boolean): BluetoothSocket {
-        val methodName = if (insecure) "createInsecureRfcommSocket" else "createRfcommSocket"
-        val method = device.javaClass.getMethod(methodName, Int::class.javaPrimitiveType!!)
-        return method.invoke(device, RFCOMM_CHANNEL) as BluetoothSocket
-    }
-
     private fun writeRequest(output: OutputStream, opcode: Int, payload: ByteArray) {
         val frame = buildRequest(opcode, payload)
         onLog("RACE TX op=0x" + opcode.toString(16).uppercase().padStart(4, '0') + " · " + frame.hex())
@@ -294,18 +310,7 @@ class AirohaRaceClient(
         output.flush()
     }
 
-    private fun buildRequest(opcode: Int, payload: ByteArray): ByteArray {
-        val length = payload.size + 2
-        return ByteArray(6 + payload.size).also { frame ->
-            frame[0] = 0x05
-            frame[1] = 0x5A
-            frame[2] = (length and 0xFF).toByte()
-            frame[3] = ((length shr 8) and 0xFF).toByte()
-            frame[4] = (opcode and 0xFF).toByte()
-            frame[5] = ((opcode shr 8) and 0xFF).toByte()
-            payload.copyInto(frame, 6)
-        }
-    }
+    private fun buildRequest(opcode: Int, payload: ByteArray): ByteArray = AirohaRaceProtocol.buildRequest(opcode, payload)
 
     private suspend fun awaitResponse(input: InputStream, expectedOpcode: Int, timeoutMs: Long): RaceFrame {
         val pending = ByteArrayOutputStream()
@@ -376,11 +381,13 @@ class AirohaRaceClient(
         AirohaRaceState(false, "Unknown", failureDetail(prefix, error))
 
     private fun failureDetail(prefix: String, error: Throwable): String {
-        val cause = error.cause ?: error
-        val message = cause.message ?: cause.javaClass.simpleName
-        onLog(prefix + " · " + cause.javaClass.simpleName + ": " + message)
-        return if (message.contains("RFCOMM blocked", true)) message
-        else "RFCOMM blocked — Force Stop the official JBL Headphones app and retry · " + prefix + " · " + cause.javaClass.simpleName + ": " + message
+        val message = error.message.orEmpty()
+        onLog(prefix + " · " + error.javaClass.simpleName + ": " + message)
+        return if (message.contains("busy", true) || message.contains("in use", true) ||
+            message.contains("refused", true) || message.contains("timeout", true) ||
+            message.contains("RFCOMM blocked", true)) {
+            "Close the official JBL Headphones app to unlock ANC control"
+        } else prefix + " · " + error.javaClass.simpleName + ": " + message
     }
 
     private fun closeSocket(socket: BluetoothSocket?) {
@@ -404,9 +411,8 @@ class AirohaRaceClient(
         private const val FRAME_HEADER_SIZE = 6
         private const val MAX_FRAME_BODY = 2048
         private const val MAX_PENDING_BYTES = 4096
-        private const val RFCOMM_CHANNEL = 21
-        private const val CONNECT_TIMEOUT_MS = 4_000L
-        private const val RFCOMM_PROBE_TIMEOUT_MS = 2_500L
+        private const val CONNECT_TIMEOUT_MS = 3_000L
+        private const val RFCOMM_PROBE_TIMEOUT_MS = 3_000L
         private const val RESPONSE_TIMEOUT_MS = 3_000L
         private const val GET_NOISE_OPCODE = 0x0901
         private const val SET_NOISE_OPCODE = 0x0E06
@@ -416,13 +422,7 @@ class AirohaRaceClient(
         val JBL_VENDOR_UUID = UUID.fromString("0000ff01-0000-1000-8000-00805f9b34ff")
         val HARMAN_CLASSIC_SPP_UUID = UUID.fromString("f8d1fbe4-7966-4334-8024-ff96c9330e15")
         val HARMAN_VOICE_SPP_UUID = UUID.fromString("81c2e72a-0591-443e-a1ff-05f988593351")
-        private val RFCOMM_PROBE_UUIDS = listOf(
-            AIROHA_SDP_RACE_UUID,
-            RACE_UUID,
-            JBL_VENDOR_UUID,
-            HARMAN_CLASSIC_SPP_UUID,
-            HARMAN_VOICE_SPP_UUID
-        )
+        private val RFCOMM_PROBE_UUIDS = listOf(RACE_UUID, AIROHA_SDP_RACE_UUID, JBL_VENDOR_UUID)
         private val modeCommands = mapOf(
             "ANC" to ModeCommand(byteArrayOf(0x00, 0x0A, 0x01), 0x01),
             "Ambient Aware" to ModeCommand(byteArrayOf(0x00, 0x0A, 0x0A), 0x0A),

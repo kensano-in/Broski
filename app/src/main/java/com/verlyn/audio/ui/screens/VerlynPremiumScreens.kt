@@ -1,11 +1,24 @@
-package com.verlyn.audio
+package com.verlyn.audio.ui.screens
+
+import com.verlyn.audio.audio.EqBandProfile
+import com.verlyn.audio.audio.VerlynAudioEngine
+import com.verlyn.audio.bluetooth.ClassicRfcommEngine
+import com.verlyn.audio.ui.components.EqSpline
+import com.verlyn.audio.ui.state.AudioUiState
+import com.verlyn.audio.ui.state.ConnectionUiState
+import com.verlyn.audio.ui.state.InspectorUiState
+import com.verlyn.audio.ui.state.SmartUiState
+import com.verlyn.audio.ui.state.VerlynProUiActions
+import com.verlyn.audio.ui.state.VerlynUiStateStore
+import com.verlyn.audio.ui.theme.VerlynTheme
+import kotlinx.coroutines.flow.StateFlow
+
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -26,17 +39,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
-import kotlin.math.roundToInt
 
 private val VBlack = Color(0xFF000000)
 private val VCard = Color(0xFF111318)
@@ -49,16 +58,18 @@ private val VGreen = Color(0xFF63D6A0)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VerlynPremiumApp(state: VerlynProUiState, actions: VerlynProUiActions) {
-    MaterialTheme(colorScheme = darkColorScheme(primary = VBlue, onPrimary = VWhite, background = VBlack, onBackground = VWhite, surface = VCard, onSurface = VWhite)) {
+fun VerlynPremiumApp(selectedTab: Int, stateStore: VerlynUiStateStore, actions: VerlynProUiActions) {
+    VerlynTheme {
         var picker by remember { mutableStateOf<String?>(null) }
+        val snackbarHostState = remember { SnackbarHostState() }
         Scaffold(
             containerColor = VBlack,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 NavigationBar(containerColor = VCard) {
                     listOf("Control", "Equalizer", "Smart", "Inspector").forEachIndexed { index, title ->
                         NavigationBarItem(
-                            selected = state.selectedTab == index,
+                            selected = selectedTab == index,
                             onClick = { actions.onTabChange(index) },
                             icon = { Icon(when (index) { 0 -> Icons.Filled.Headphones; 1 -> Icons.Filled.MusicNote; 2 -> Icons.Filled.Settings; else -> Icons.Filled.Bluetooth }, title) },
                             label = { Text(title, fontSize = 10.sp) }
@@ -77,16 +88,16 @@ fun VerlynPremiumApp(state: VerlynProUiState, actions: VerlynProUiActions) {
                         Icon(Icons.Filled.Bluetooth, null, tint = VBlueLight)
                     }
                 }
-                when (state.selectedTab) {
-                    0 -> ControlTab(state, actions)
-                    1 -> EqualizerTab(state, actions)
-                    2 -> SmartTab(state, actions) { picker = it }
-                    else -> InspectorTab(state, actions)
+                when (selectedTab) {
+                    0 -> ControlScreen(stateStore.connection, stateStore.audio, snackbarHostState, actions)
+                    1 -> EqualizerScreen(stateStore.audio, actions)
+                    2 -> SmartScreen(stateStore.smart, actions) { picker = it }
+                    else -> InspectorScreen(stateStore.inspector, actions)
                 }
             }
         }
         picker?.let { slot ->
-            val current = state.triggerActions[slot] ?: "disabled"
+            val current = stateStore.smart.value.triggerActions[slot] ?: "disabled"
             ModalBottomSheet(onDismissRequest = { picker = null }, containerColor = VCard) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("ASSIGN ACTION", color = VBlueLight, fontWeight = FontWeight.Bold)
@@ -108,44 +119,38 @@ fun VerlynPremiumApp(state: VerlynProUiState, actions: VerlynProUiActions) {
 }
 
 @Composable
-private fun ControlTab(s: VerlynProUiState, a: VerlynProUiActions) {
+private fun ControlScreen(
+    connectionFlow: StateFlow<ConnectionUiState>,
+    audioFlow: StateFlow<AudioUiState>,
+    snackbarHostState: SnackbarHostState,
+    a: VerlynProUiActions
+) {
+    val connection by connectionFlow.collectAsState()
+    val audio by audioFlow.collectAsState()
+    LaunchedEffect(connection.noiseStatus) {
+        if (connection.noiseStatus == "Close the official JBL Headphones app to unlock ANC control") {
+            snackbarHostState.showSnackbar(connection.noiseStatus)
+        }
+    }
     val batterySweep by animateFloatAsState(
-        targetValue = (s.batteryPercent ?: 0).coerceIn(0, 100).toFloat() * 3.6f,
+        targetValue = (connection.batteryPercent ?: 0).coerceIn(0, 100).toFloat() * 3.6f,
         label = "headset-battery-ring"
     )
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Surface(
-            color = VCard,
-            shape = RoundedCornerShape(11.dp),
-            border = BorderStroke(1.dp, VBorder)
-        ) {
-            val bound = s.audioSessionBindings.firstOrNull() ?: "No media session"
-            val auto = if (s.companionConfigured && s.audioConnected) "ON" else "STANDBY"
-            val activeDsp = s.effectStatus.substringBefore(" · ").ifBlank { s.engineMode.uppercase(Locale.US) }
-            Text(
-                ("APP " + bound + "  ·  DSP " + activeDsp +
-                    "  ·  CODEC " + s.codecStatus + "  ·  AUTO " + auto).take(160),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
-                color = VMuted,
-                fontSize = 8.sp,
-                maxLines = 1
-            )
-        }
-        if (!s.quickSetupDismissed && (!s.companionConfigured || !s.batteryUnrestricted || !s.assistantSelected)) {
+        if (!connection.quickSetupDismissed && (!connection.companionConfigured || !connection.batteryUnrestricted || !connection.assistantSelected)) {
             PremiumCard {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("QUICK SETUP", modifier = Modifier.weight(1f), color = VBlueLight, fontWeight = FontWeight.Bold)
+                    Text("SETUP PROGRESS", modifier = Modifier.weight(1f), color = VBlueLight, fontWeight = FontWeight.Bold)
                     TextButton(onClick = a.onDismissQuickSetup) { Text("DISMISS", color = VMuted, fontSize = 9.sp) }
                 }
-                Text("Complete these three steps for connected-headset wake-up.", color = VMuted, fontSize = 10.sp)
-                Setting("Smart Auto-Connect", if (s.companionConfigured) "JBL association saved" else "Associate JBL Tune 770NC") {
-                    Button(onClick = a.onAssociateHeadset, enabled = !s.companionConfigured, colors = ButtonDefaults.buttonColors(containerColor = VBlue)) { Text(if (s.companionConfigured) "DONE" else "SET UP") }
+                if (!connection.companionConfigured) Setting("Smart Auto-Connect", "Associate JBL Tune 770NC") {
+                    Button(onClick = a.onAssociateHeadset, enabled = !connection.companionConfigured, colors = ButtonDefaults.buttonColors(containerColor = VBlue)) { Text(if (connection.companionConfigured) "DONE" else "SET UP") }
                 }
-                Setting("Unrestricted Battery", if (s.batteryUnrestricted) "Optimization exemption granted" else "Allow the companion to survive screen-off") {
-                    Button(onClick = a.onRequestBatteryUnrestricted, enabled = !s.batteryUnrestricted, colors = ButtonDefaults.buttonColors(containerColor = VBlue)) { Text(if (s.batteryUnrestricted) "DONE" else "ALLOW") }
+                if (!connection.batteryUnrestricted) Setting("Unrestricted Battery", "Allow the companion to survive screen-off") {
+                    Button(onClick = a.onRequestBatteryUnrestricted, enabled = !connection.batteryUnrestricted, colors = ButtonDefaults.buttonColors(containerColor = VBlue)) { Text(if (connection.batteryUnrestricted) "DONE" else "ALLOW") }
                 }
-                Setting("Headset Assistant Trigger", if (s.assistantSelected) "Verlyn is the selected assistant" else "Choose Verlyn in voice input settings") {
-                    Button(onClick = a.onOpenVoiceInputSettings, enabled = !s.assistantSelected, colors = ButtonDefaults.buttonColors(containerColor = VBlue)) { Text(if (s.assistantSelected) "DONE" else "OPEN") }
+                if (!connection.assistantSelected) Setting("Headset Assistant", "Choose Verlyn in voice input settings") {
+                    Button(onClick = a.onOpenVoiceInputSettings, enabled = !connection.assistantSelected, colors = ButtonDefaults.buttonColors(containerColor = VBlue)) { Text(if (connection.assistantSelected) "DONE" else "OPEN") }
                 }
             }
         }
@@ -157,7 +162,7 @@ private fun ControlTab(s: VerlynProUiState, a: VerlynProUiActions) {
                         val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
                         val stroke = androidx.compose.ui.graphics.drawscope.Stroke(3.dp.toPx(), cap = StrokeCap.Round)
                         drawArc(VBorder, -90f, 360f, false, topLeft = Offset(inset, inset), size = arcSize, style = stroke)
-                        if (s.batteryPercent != null) {
+                        if (connection.batteryPercent != null) {
                             drawArc(VBlueLight, -90f, batterySweep, false, topLeft = Offset(inset, inset), size = arcSize, style = stroke)
                         }
                     }
@@ -168,16 +173,16 @@ private fun ControlTab(s: VerlynProUiState, a: VerlynProUiActions) {
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text("JBL TUNE 770NC", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Text(if (s.audioConnected) "Connected" else "Not connected", color = if (s.audioConnected) VGreen else VMuted, fontSize = 11.sp)
-                    if (s.firmwareVersion.isNotBlank()) {
-                        Text("FW " + s.firmwareVersion, color = VBlueLight, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (connection.audioConnected) "Connected" else "Not connected", color = if (connection.audioConnected) VGreen else VMuted, fontSize = 11.sp)
+                    if (connection.firmwareVersion.isNotBlank()) {
+                        Text("FW " + connection.firmwareVersion, color = VBlueLight, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
                     }
                     Surface(color = VBlue.copy(alpha = .12f), shape = RoundedCornerShape(7.dp)) {
-                        Text(if (s.audioConnected) "A2DP · CONNECTED" else routeText(s.route).uppercase(), color = VBlueLight, fontSize = 8.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp), maxLines = 1)
+                        Text(if (connection.audioConnected) "A2DP · CONNECTED" else routeText(connection.route).uppercase(), color = VBlueLight, fontSize = 8.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp), maxLines = 1)
                     }
                 }
                 Column(horizontalAlignment = Alignment.End) {
-                    Text(s.batteryPercent?.let { "$it%" } ?: "—", fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Text(connection.batteryPercent?.let { "$it%" } ?: "—", fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     Text("BATTERY", color = VMuted, fontSize = 8.sp)
                 }
             }
@@ -185,19 +190,18 @@ private fun ControlTab(s: VerlynProUiState, a: VerlynProUiActions) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Column {
                     Text("BLUETOOTH AUDIO", color = VMuted, fontSize = 9.sp)
-                    Text(if (s.audioConnected) "ACTIVE" else "STANDBY", color = if (s.audioConnected) VGreen else VMuted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text(if (connection.audioConnected) "CONNECTED" else "DISCONNECTED", color = if (connection.audioConnected) VGreen else VMuted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
                 Column(horizontalAlignment = Alignment.End) {
-                    Text("CLASSIC LINK", color = VMuted, fontSize = 9.sp)
-                    val classicConnected = s.audioConnected && s.rfcommState.startsWith("Connected", true)
-            Text(if (classicConnected) "CONNECTED" else "DISCONNECTED", color = if (classicConnected) VBlueLight else VMuted, fontSize = 10.sp)
+                    Text("NOISE MODE", color = VMuted, fontSize = 9.sp)
+                    Text(if (connection.noiseControlReady) connection.noiseMode else "Unavailable", color = if (connection.noiseControlReady) VBlueLight else VMuted, fontSize = 10.sp)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = a.onConnectHeadset, Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = VBlue)) { Text("Connect") }
                 OutlinedButton(onClick = a.onDisconnectHeadset, Modifier.weight(1f)) { Text("Disconnect") }
             }
-            OutlinedButton(onClick = a.onFindHeadsetPing, enabled = s.audioConnected, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = a.onFindHeadsetPing, enabled = connection.audioConnected, modifier = Modifier.fillMaxWidth()) {
                 Text("FIND MY HEADSET · PLAY PING")
             }
         }
@@ -205,15 +209,15 @@ private fun ControlTab(s: VerlynProUiState, a: VerlynProUiActions) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("NOISE CONTROL", fontWeight = FontWeight.Bold)
-                    Text(if (s.noiseControlReady) "Headset: " + s.noiseMode else "Tap a mode to read or change it", color = VMuted, fontSize = 10.sp)
+                    Text(if (connection.noiseControlReady) "Headset: " + connection.noiseMode else "Tap a mode to read or change it", color = VMuted, fontSize = 10.sp)
                 }
-                TinyTag(if (s.noiseControlReady) "READY" else "STANDBY", s.noiseControlReady)
+                TinyTag(if (connection.noiseControlReady) "READY" else "CONNECT", connection.noiseControlReady)
             }
             listOf("ANC", "Ambient Aware", "TalkThru", "Off").chunked(2).forEach { modes ->
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     modes.forEach { mode ->
-                        val enabled = s.audioConnected
-                        val selected = s.noiseMode.equals(mode, true)
+                        val enabled = connection.audioConnected
+                        val selected = connection.noiseMode.equals(mode, true)
                         Surface(Modifier.weight(1f).clickable(enabled = enabled) { a.onNoiseModeChange(mode) },
                             color = if (selected) VBlue.copy(alpha = .2f) else Color(0xFF171B23),
                             shape = RoundedCornerShape(11.dp), border = BorderStroke(1.dp, if (selected) VBlue else VBorder)) {
@@ -222,35 +226,31 @@ private fun ControlTab(s: VerlynProUiState, a: VerlynProUiActions) {
                     }
                 }
             }
-            Text(s.noiseStatus.ifBlank { "No RFCOMM attempt yet" }, color = VMuted, fontSize = 9.sp)
         }
         PremiumCard {
             Text("QUICK AUDIO", fontWeight = FontWeight.Bold)
-            Setting("Bass boost", "Low-frequency enhancement") { Switch(s.bassBoostEnabled, a.onBassBoostChange) }
-            Value("Bass strength", s.bassBoostStrength, 0f..100f, "%", a.onBassStrengthChange)
-            Setting("Spatial audio", "Android Virtualizer effect") { Switch(s.spatialEnabled, a.onSpatialChange) }
-            Value("Spatial", s.spatialStrength, 0f..100f, "%", a.onSpatialStrengthChange)
-            Setting("Peak limiter", "Output headroom control") { Switch(s.limiterEnabled, a.onLimiterChange) }
+            Setting("Bass boost", "Low-frequency enhancement") { Switch(audio.bassBoostEnabled, a.onBassBoostChange) }
+            Value("Bass strength", audio.bassBoostStrength, 0f..100f, "%", a.onBassStrengthChange)
+            Setting("Spatial audio", "Wider stereo presentation") { Switch(audio.spatialEnabled, a.onSpatialChange) }
+            Value("Spatial", audio.spatialStrength, 0f..100f, "%", a.onSpatialStrengthChange)
+            Setting("Peak limiter", "Output headroom control") { Switch(audio.limiterEnabled, a.onLimiterChange) }
         }
     }
 }
 
 @Composable
-private fun EqualizerTab(s: VerlynProUiState, a: VerlynProUiActions) {
-    var active by remember { mutableIntStateOf(-1) }
-    var activeGain by remember { mutableFloatStateOf(0f) }
-    var draft by remember(s.gains) { mutableStateOf(s.gains) }
+private fun EqualizerScreen(audioFlow: StateFlow<AudioUiState>, a: VerlynProUiActions) {
+    val audio by audioFlow.collectAsState()
+    var draft by remember(audio.gains) { mutableStateOf(audio.gains) }
     var showSave by remember { mutableStateOf(false) }
     var presetName by remember { mutableStateOf("My JBL Profile") }
     var presetDialogMode by remember { mutableStateOf("save") }
     var presetDialogSource by remember { mutableStateOf("") }
-    val haptic = LocalHapticFeedback.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PremiumCard {
             Text(
-                s.audioSessionBindings.firstOrNull()?.let { "Bound: " + it + " · Active" }
-                    ?: "Not bound to player — Open Spotify Settings → Equalizer",
-                color = if (s.audioSessionBindings.isNotEmpty()) VGreen else VMuted,
+                if (audio.audioSessionBindings.isNotEmpty()) "Audio processing active" else "Ready when music starts",
+                color = if (audio.audioSessionBindings.isNotEmpty()) VGreen else VMuted,
                 fontSize = 9.sp
             )
             Surface(
@@ -261,14 +261,14 @@ private fun EqualizerTab(s: VerlynProUiState, a: VerlynProUiActions) {
                         a.onEqBypassChange(false)
                     })
                 },
-                color = if (s.audioBypassed) VBlue.copy(alpha = .24f) else Color(0xFF171B23),
+                color = if (audio.audioBypassed) VBlue.copy(alpha = .24f) else Color(0xFF171B23),
                 shape = RoundedCornerShape(11.dp),
-                border = BorderStroke(1.dp, if (s.audioBypassed) VBlueLight else VBorder)
+                border = BorderStroke(1.dp, if (audio.audioBypassed) VBlueLight else VBorder)
             ) {
                 Text(
-                    if (s.audioBypassed) "ORIGINAL SOUND · RELEASE TO RESTORE" else "HOLD FOR ORIGINAL SOUND · A/B",
+                    if (audio.audioBypassed) "ORIGINAL SOUND · RELEASE TO RESTORE" else "HOLD FOR ORIGINAL SOUND · A/B",
                     modifier = Modifier.padding(vertical = 12.dp),
-                    color = if (s.audioBypassed) VBlueLight else VMuted,
+                    color = if (audio.audioBypassed) VBlueLight else VMuted,
                     textAlign = TextAlign.Center,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
@@ -276,44 +276,45 @@ private fun EqualizerTab(s: VerlynProUiState, a: VerlynProUiActions) {
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(if (s.engineMode == "native") "5-BAND EQUALIZER" else "10-BAND EQUALIZER", fontWeight = FontWeight.Bold)
-                    Text(s.selectedPreset, color = VBlueLight, fontSize = 10.sp)
+                    Text(if (audio.engineMode == "native") "5-BAND EQUALIZER" else "10-BAND EQUALIZER", fontWeight = FontWeight.Bold)
+                    Text(audio.selectedPreset, color = VBlueLight, fontSize = 10.sp)
                 }
-                Switch(s.eqEnabled, a.onEqEnabledChange)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = a.onTestEq, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                        Text(if (audio.testAudioStatus.contains("playing", true)) "STOP" else "TEST BEAT", fontSize = 9.sp)
+                    }
+                    Switch(audio.eqEnabled, a.onEqEnabledChange)
+                }
             }
             Text("ENGINE MODE", color = VMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                FilterChip(selected = s.engineMode == "dynamics", onClick = { a.onEngineModeChange("dynamics") }, label = { Text("DynamicsProcessing (10-band)", fontSize = 10.sp) })
-                FilterChip(selected = s.engineMode == "native", onClick = { a.onEngineModeChange("native") }, label = { Text("Compatibility Equalizer (5-band Native)", fontSize = 10.sp) })
+                FilterChip(selected = audio.engineMode == "dynamics", onClick = { a.onEngineModeChange("dynamics") }, label = { Text("DynamicsProcessing (10-band)", fontSize = 10.sp) })
+                FilterChip(selected = audio.engineMode == "native", onClick = { a.onEngineModeChange("native") }, label = { Text("Compatibility Equalizer (5-band Native)", fontSize = 10.sp) })
             }
-            if (s.engineMode == "dynamics") {
+            if (audio.engineMode == "dynamics") {
                 Text("3-BAND DYNAMIC PUNCH", color = VBlueLight, fontWeight = FontWeight.Bold, fontSize = 9.sp)
-                Value("Bass Punch", s.bassPunch, -6f..6f, " dB") { a.onMbcTuningChange("bass", it) }
-                Value("Vocal Presence", s.vocalPresence, -6f..6f, " dB") { a.onMbcTuningChange("vocal", it) }
-                Value("Treble Air", s.trebleAir, -6f..6f, " dB") { a.onMbcTuningChange("air", it) }
+                Value("Bass Punch", audio.bassPunch, -6f..6f, " dB") { a.onMbcTuningChange("bass", it) }
+                Value("Vocal Presence", audio.vocalPresence, -6f..6f, " dB") { a.onMbcTuningChange("vocal", it) }
+                Value("Treble Air", audio.trebleAir, -6f..6f, " dB") { a.onMbcTuningChange("air", it) }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("−12 dB", color = VMuted, fontSize = 9.sp)
-                Text(if (active >= 0) String.format(Locale.US, "%+.1f dB", activeGain) else "DRAG A NODE", color = VBlueLight, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                Text("DRAG A NODE", color = VBlueLight, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 Text("+12 dB", color = VMuted, fontSize = 9.sp)
             }
-            val graphCenters = if (s.engineMode == "native") {
-                s.nativeBandCentersHz.takeIf { it.isNotEmpty() } ?: listOf(60, 230, 910, 3600, 14000)
+            val graphCenters = if (audio.engineMode == "native") {
+                audio.nativeBandCentersHz.takeIf { it.isNotEmpty() } ?: listOf(60, 230, 910, 3600, 14000)
             } else {
                 listOf(32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
             }
             val graphValues = remember(draft, graphCenters) {
                 graphCenters.map { frequency -> gainAtFrequency(frequency.toFloat(), draft) }
             }
-            EqSpline(graphValues) { nodeIndex, value ->
+            EqSpline(gains = graphValues) { nodeIndex, value ->
                 val frequency = graphCenters.getOrElse(nodeIndex) { 1000 }
                 if (draft.isNotEmpty()) {
-                    val gainIndex = (VerlynAudioEngine.BAND_FREQUENCIES.indices.minByOrNull { index ->
-                        kotlin.math.abs(kotlin.math.ln(VerlynAudioEngine.BAND_FREQUENCIES[index].toDouble()) - kotlin.math.ln(frequency.toDouble()))
-                    } ?: nodeIndex).coerceIn(0, draft.lastIndex)
-                    if (active != nodeIndex) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    active = nodeIndex
-                    activeGain = value
+                    val anchorIndex = EqBandProfile.nearestAnchorIndex(frequency, VerlynAudioEngine.BAND_FREQUENCIES.map { it.toInt() }.toIntArray())
+                    val gainIndex = EqBandProfile.clampIndex(anchorIndex, draft.size).let { if (it < 0) nodeIndex.coerceIn(0, draft.lastIndex) else it }
                     draft = draft.toMutableList().also { it[gainIndex] = value }
                     a.onGainChange(gainIndex, value)
                 }
@@ -321,23 +322,13 @@ private fun EqualizerTab(s: VerlynProUiState, a: VerlynProUiActions) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 graphCenters.forEach { frequency -> Text(formatEqFrequency(frequency), color = VMuted, fontSize = 7.sp, maxLines = 1) }
             }
-            Setting(
-                "Apply to Global Mix (Fallback)",
-                "Explicitly attempts Android session 0 when a player does not expose a media session"
-            ) {
-                Switch(s.globalMixFallbackEnabled, a.onGlobalMixFallbackChange)
-            }
-            OutlinedButton(onClick = a.onTestEq, modifier = Modifier.fillMaxWidth()) {
-                Text(if (s.testAudioStatus.contains("playing", true)) "STOP TEST BEAT" else "TEST BEAT")
-            }
-            if (s.testAudioStatus.isNotBlank()) Text(s.testAudioStatus, color = VMuted, fontSize = 9.sp)
         }
         PremiumCard {
             Text("SOUND PROFILES", fontWeight = FontWeight.Bold)
             listOf("Flat", "Studio", "Bass", "Club", "Extreme Bass", "Vocal", "Jazz", "Podcast", "Gaming").chunked(3).forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     row.forEach { name ->
-                        val selected = s.selectedPreset.equals(name, true)
+                        val selected = audio.selectedPreset.equals(name, true)
                         Surface(Modifier.weight(1f).clickable { a.onPreset(name) }, color = if (selected) VBlue.copy(alpha = .2f) else Color(0xFF171B23), shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, if (selected) VBlue else VBorder)) {
                             Text(name, Modifier.padding(vertical = 11.dp, horizontal = 3.dp), textAlign = TextAlign.Center, fontSize = 10.sp)
                         }
@@ -345,7 +336,7 @@ private fun EqualizerTab(s: VerlynProUiState, a: VerlynProUiActions) {
                     repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
-            s.customPresets.forEach { preset ->
+            audio.customPresets.forEach { preset ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(preset.name, Modifier.weight(1f), fontSize = 11.sp)
                     TextButton(onClick = { a.onPreset(preset.name) }) { Text("APPLY") }
@@ -373,19 +364,11 @@ private fun EqualizerTab(s: VerlynProUiState, a: VerlynProUiActions) {
         }
         PremiumCard {
             Text("TONE & OUTPUT", fontWeight = FontWeight.Bold)
-            Value("Preamp", s.preamp, -12f..12f, "dB", a.onPreampChange)
-            Value("Clarity", s.clarity, -6f..6f, "dB", a.onClarityChange)
-            Value("L / R balance", s.balance, -1f..1f, "", a.onBalanceChange)
-            Setting("Channel balance", "Enable stereo balance") { Switch(s.balanceEnabled, a.onBalanceEnabledChange) }
-            Setting("Peak limiter", "Output headroom control") { Switch(s.limiterEnabled, a.onLimiterChange) }
-            Text(s.effectStatus, color = VMuted, fontSize = 9.sp)
-            if (s.audioSessionBindings.isEmpty()) {
-                Text("Waiting for playback start — restart or pause/play music to attach", color = VMuted, fontSize = 9.sp)
-            } else {
-                s.audioSessionBindings.forEach { binding ->
-                    Text("Bound to " + binding, color = VBlueLight, fontSize = 9.sp)
-                }
-            }
+            Value("Preamp", audio.preamp, -12f..12f, "dB", a.onPreampChange)
+            Value("Clarity", audio.clarity, -6f..6f, "dB", a.onClarityChange)
+            Value("L / R balance", audio.balance, -1f..1f, "", a.onBalanceChange)
+            Setting("Channel balance", "Enable stereo balance") { Switch(audio.balanceEnabled, a.onBalanceEnabledChange) }
+            Setting("Peak limiter", "Output headroom control") { Switch(audio.limiterEnabled, a.onLimiterChange) }
         }
     }
     if (showSave) {
@@ -440,55 +423,8 @@ private fun formatEqFrequency(frequencyHz: Int): String =
     } else "${frequencyHz}Hz"
 
 @Composable
-private fun EqSpline(gains: List<Float>, onChange: (Int, Float) -> Unit) {
-    val current by rememberUpdatedState(gains)
-    val callback by rememberUpdatedState(onChange)
-    Canvas(Modifier.fillMaxWidth().height(218.dp).padding(horizontal = 8.dp).pointerInput(current.size) {
-        detectDragGestures(
-            onDragStart = { p ->
-                if (current.isNotEmpty() && size.width > 0f && size.height > 0f) {
-                    val lastIndex = current.lastIndex.coerceAtLeast(0)
-                    val i = ((p.x / size.width) * lastIndex).roundToInt().coerceIn(0, lastIndex)
-                    callback(i, (12f - p.y / size.height * 24f).coerceIn(-12f, 12f))
-                }
-            },
-            onDrag = { change, _ ->
-                if (current.isNotEmpty() && size.width > 0f && size.height > 0f) {
-                    val lastIndex = current.lastIndex.coerceAtLeast(0)
-                    val i = ((change.position.x / size.width) * lastIndex).roundToInt().coerceIn(0, lastIndex)
-                    callback(i, (12f - change.position.y / size.height * 24f).coerceIn(-12f, 12f))
-                    change.consume()
-                }
-            }
-        )
-    }) {
-        val pointCount = current.size.coerceAtLeast(2)
-        val points = List(pointCount) { i -> Offset(size.width * i / (pointCount - 1f), size.height * (12f - current.getOrElse(i) { 0f }.coerceIn(-12f, 12f)) / 24f) }
-        for (i in 0..4) {
-            val y = size.height * i / 4f
-            drawLine(VBorder, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
-        }
-        val path = Path().apply {
-            moveTo(points.first().x, points.first().y)
-            for (i in 0 until points.lastIndex) {
-                val p = points[i]; val q = points[i + 1]; val dx = (q.x - p.x) / 3f
-                cubicTo(p.x + dx, p.y, q.x - dx, q.y, q.x, q.y)
-            }
-        }
-        val fill = Path().apply { addPath(path); lineTo(points.last().x, size.height); lineTo(points.first().x, size.height); close() }
-        drawPath(fill, Brush.verticalGradient(listOf(VBlue.copy(alpha = .34f), VBlue.copy(alpha = .01f))))
-        drawPath(path, VBlue.copy(alpha = .2f), style = androidx.compose.ui.graphics.drawscope.Stroke(9.dp.toPx(), cap = StrokeCap.Round))
-        drawPath(path, Brush.horizontalGradient(listOf(VBlue, VBlueLight)), style = androidx.compose.ui.graphics.drawscope.Stroke(2.7.dp.toPx(), cap = StrokeCap.Round))
-        points.forEach { point ->
-            drawCircle(VBlue.copy(alpha = .17f), 9.dp.toPx(), point)
-            drawCircle(VBlack, 5.dp.toPx(), point)
-            drawCircle(VWhite, 2.5.dp.toPx(), point)
-        }
-    }
-}
-
-@Composable
-private fun SmartTab(s: VerlynProUiState, a: VerlynProUiActions, pick: (String) -> Unit) {
+private fun SmartScreen(smartFlow: StateFlow<SmartUiState>, a: VerlynProUiActions, pick: (String) -> Unit) {
+    val s by smartFlow.collectAsState()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PremiumCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -527,7 +463,7 @@ private fun SmartTab(s: VerlynProUiState, a: VerlynProUiActions, pick: (String) 
         PremiumCard {
             Text("EQ SCROLL MODE", fontWeight = FontWeight.Bold)
             Text("Vol + / Vol − selects the next or previous preset. Each change is previewed for four seconds; five seconds of inactivity locks the preset.", color = VMuted, fontSize = 10.sp)
-            Text("Sleep timer command cycles 15 · 30 · 60 minutes · Off.", color = VMuted, fontSize = 10.sp)
+            Text("Sleep timer command cycles 15 · 30 · 45 · 60 minutes · Off.", color = VMuted, fontSize = 10.sp)
         }
         PremiumCard {
             Text("PER-APP AUTO EQ", color = VBlueLight, fontWeight = FontWeight.Bold)
@@ -648,7 +584,8 @@ private fun HeadsetGestureAssignment(
 }
 
 @Composable
-private fun InspectorTab(s: VerlynProUiState, a: VerlynProUiActions) {
+private fun InspectorScreen(inspectorFlow: StateFlow<InspectorUiState>, a: VerlynProUiActions) {
+    val s by inspectorFlow.collectAsState()
     var confirmPowerOff by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (s.lastCrashReport.isNotBlank()) {
@@ -688,6 +625,12 @@ private fun InspectorTab(s: VerlynProUiState, a: VerlynProUiActions) {
             TextButton(onClick = a.onCopyDump) { Text("Copy diagnostic dump") }
             OutlinedButton(onClick = { confirmPowerOff = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Power off headset")
+            }
+        }
+        PremiumCard {
+            Text("AUDIO ENGINE", color = VBlueLight, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+            Setting("Global Mix Fallback", "Use session zero only when a media app exposes no session") {
+                Switch(s.globalMixFallbackEnabled, a.onGlobalMixFallbackChange)
             }
         }
         PremiumCard {
@@ -737,7 +680,7 @@ private fun InspectorTab(s: VerlynProUiState, a: VerlynProUiActions) {
                 Button(onClick = a.onSendRfcommHex, modifier = Modifier.weight(1f)) { Text("SEND HEX") }
             }
             OutlinedButton(onClick = a.onProbeAllRfcommUuids, modifier = Modifier.fillMaxWidth()) {
-                Text("PROBE ALL RFCOMM UUIDs · 2.5s EACH")
+                Text("PROBE ALL RFCOMM UUIDs · 3s EACH")
             }
             Text(s.rfcommProbeStatus, color = VMuted, fontSize = 8.sp, lineHeight = 11.sp, maxLines = 8)
         }
@@ -746,7 +689,7 @@ private fun InspectorTab(s: VerlynProUiState, a: VerlynProUiActions) {
             s.classicSdpUuids.forEach { Text(it, color = VMuted, fontSize = 9.sp) }
         }
         PremiumCard {
-            Text("FAST PAIR RFCOMM", color = VBlueLight, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+            Text("RFCOMM CAPTURE", color = VBlueLight, fontWeight = FontWeight.Bold, fontSize = 10.sp)
             if (s.rfcommCaptureLog.isEmpty()) Text("No packets captured", color = VMuted, fontSize = 10.sp)
             else s.rfcommCaptureLog.take(30).forEach { Text(it, color = VMuted, fontSize = 8.sp, lineHeight = 12.sp) }
         }

@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.audio
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -16,7 +16,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /** Continuous bass/synth test loop bound to its own AudioTrack session for DSP verification. */
-class EqTestAudioPlayer(
+class TestBeatPlayer(
     private val engine: VerlynAudioEngine,
     private val onStatus: (String) -> Unit
 ) {

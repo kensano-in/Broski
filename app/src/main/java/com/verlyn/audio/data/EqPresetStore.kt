@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.data
 
 import android.content.Context
 import android.util.Base64

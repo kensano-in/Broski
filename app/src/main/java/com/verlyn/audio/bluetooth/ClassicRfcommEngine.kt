@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.bluetooth
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter

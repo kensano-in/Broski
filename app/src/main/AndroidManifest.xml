@@ -57,12 +57,12 @@
             </intent-filter>
         </activity>
         <service
-            android:name=".VerlynConnectionService"
+            android:name=".service.VerlynConnectionService"
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback" />
         <activity
-            android:name=".VerlynAssistActivity"
+            android:name=".smart.VerlynAssistActivity"
             android:exported="true"
             android:launchMode="singleInstance"
             android:excludeFromRecents="true"
@@ -79,7 +79,7 @@
             </intent-filter>
         </activity>
         <service
-            android:name=".VerlynVoiceInteractionService"
+            android:name=".smart.VerlynVoiceInteractionService"
             android:permission="android.permission.BIND_VOICE_INTERACTION"
             android:exported="true">
             <intent-filter>
@@ -90,7 +90,7 @@
                 android:resource="@xml/verlyn_voice_interaction_service" />
         </service>
         <service
-            android:name=".VerlynVoiceInteractionSessionService"
+            android:name=".smart.VerlynVoiceInteractionSessionService"
             android:permission="android.permission.BIND_VOICE_INTERACTION"
             android:exported="true">
             <intent-filter>
@@ -98,7 +98,7 @@
             </intent-filter>
         </service>
         <service
-            android:name=".VerlynRecognitionService"
+            android:name=".smart.VerlynRecognitionService"
             android:permission="android.permission.BIND_SPEECH_RECOGNITION_SERVICE"
             android:exported="true">
             <intent-filter>
@@ -106,7 +106,7 @@
             </intent-filter>
         </service>
         <service
-            android:name=".VerlynCompanionService"
+            android:name=".bluetooth.VerlynCompanionService"
             android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE"
             android:exported="true">
             <intent-filter>
@@ -114,7 +114,7 @@
             </intent-filter>
         </service>
         <receiver
-            android:name=".BluetoothConnectionReceiver"
+            android:name=".bluetooth.BluetoothConnectionReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>

@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.smart
 
 import android.content.Context
 import android.media.AudioAttributes
@@ -14,7 +14,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Media-routed TTS with an explicit exclusive-focus session for headset Command Mode. */
-class VoiceAnnouncer(
+class VerlynTtsSpeaker(
     context: Context,
     private val onUtteranceFinished: () -> Unit = {},
     private val onStatus: (String) -> Unit = {}

@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.service
 
 import android.content.BroadcastReceiver
 import android.content.Context

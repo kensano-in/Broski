@@ -1,6 +1,6 @@
 @file:Suppress("DEPRECATION")
 
-package com.verlyn.audio
+package com.verlyn.audio.audio
 
 import android.content.Context
 import android.media.AudioManager
