@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.smart
 
 import android.os.SystemClock
 

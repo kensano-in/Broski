@@ -2,6 +2,23 @@
 
 package com.verlyn.audio
 
+import com.verlyn.audio.audio.EqBandProfile
+import com.verlyn.audio.audio.TestBeatPlayer
+import com.verlyn.audio.audio.VerlynAudioEngine
+import com.verlyn.audio.audio.VerlynAudioRuntime
+import com.verlyn.audio.bluetooth.BluetoothMonitor
+import com.verlyn.audio.bluetooth.ClassicRfcommEngine
+import com.verlyn.audio.data.EqPreset
+import com.verlyn.audio.data.EqPresetStore
+import com.verlyn.audio.data.VerlynPreferences
+import com.verlyn.audio.service.VerlynConnectionService
+import com.verlyn.audio.smart.VerlynSmartButtonService
+import com.verlyn.audio.smart.VerlynTtsSpeaker
+import com.verlyn.audio.ui.screens.VerlynPremiumApp
+import com.verlyn.audio.ui.state.VerlynProUiActions
+import com.verlyn.audio.ui.state.VerlynProUiState
+import com.verlyn.audio.ui.state.VerlynUiStateStore
+
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothA2dp
@@ -141,6 +158,8 @@ private data class GattOperation(
 @SuppressLint("MissingPermission")
 class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val uiStateStore = VerlynUiStateStore()
+    private val bluetoothMonitor by lazy { BluetoothMonitor(this) }
     private val deviceRows = mutableStateListOf<DeviceRow>()
     private val gattServices = mutableStateListOf<GattServiceRow>()
     private val packetLog = mutableStateListOf<String>()
@@ -150,8 +169,8 @@ class MainActivity : ComponentActivity() {
     private val customPresets = mutableStateListOf<EqPreset>()
     private val autoEqRules = mutableStateMapOf<String, String>()
     private val smartTriggerActions = mutableStateMapOf<String, String>()
-    private lateinit var voiceAnnouncer: VoiceAnnouncer
-    private lateinit var eqTestPlayer: EqTestAudioPlayer
+    private lateinit var voiceAnnouncer: VerlynTtsSpeaker
+    private lateinit var eqTestPlayer: TestBeatPlayer
     private var rfcommState by mutableStateOf("Disconnected")
     private var headsetBatteryPercent by mutableStateOf<Int?>(null)
     private var headsetBatteryDetail by mutableStateOf("Connect Fast Pair RFCOMM to receive headset battery events")
@@ -276,7 +295,7 @@ class MainActivity : ComponentActivity() {
     private val eqGains = mutableStateListOf<Float>().apply { repeat(10) { add(0f) } }
     private val compatibilitySessions = mutableSetOf<Int>()
 
-    private val preferences by lazy { getSharedPreferences("verlyn_audio_preferences", Context.MODE_PRIVATE) }
+    private val preferences by lazy { VerlynPreferences(this).sharedPreferences }
 
     companion object { private const val ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL = "android.media.action.DISPLAY_AUDIO_EFFECT_CONTROL_PANEL" }
 
@@ -302,9 +321,6 @@ class MainActivity : ComponentActivity() {
         else "Scan complete. Found ${deviceRows.size} device(s)."
     }
 
-    private val routePoll = object : Runnable {
-        override fun run() { refreshOutputRoute(); mainHandler.postDelayed(this, 4_000L) }
-    }
 
     private val audioApplyTask = Runnable {
         saveAudioPreferences()
@@ -656,13 +672,13 @@ class MainActivity : ComponentActivity() {
             )
         }
         audioEffectStatus = audioEngine.statusForEffects()
-        voiceAnnouncer = VoiceAnnouncer(this) { status ->
+        voiceAnnouncer = VerlynTtsSpeaker(this) { status ->
             runOnUiThread {
                 ttsStatus = status
                 appendLog("TTS: " + status)
             }
         }
-        eqTestPlayer = EqTestAudioPlayer(audioEngine) { status ->
+        eqTestPlayer = TestBeatPlayer(audioEngine) { status ->
             runOnUiThread { updateTestAudioStatus(status) }
         }
         handleAudioEffectPanelIntent(intent)
@@ -676,8 +692,7 @@ class MainActivity : ComponentActivity() {
         requestProfileProxies()
 
         setContent {
-            VerlynPremiumApp(
-                state = VerlynProUiState(
+            val screenSnapshot = VerlynProUiState(
                     selectedTab = selectedTab,
                     audioConnected = a2dpConnected,
                     a2dpConnected = a2dpConnected,
@@ -725,7 +740,7 @@ class MainActivity : ComponentActivity() {
                     clarity = clarityValue,
                     firmwareVersion = firmwareVersion,
                     modelId = modelId,
-                    batterySource = if (headsetBatteryPercent != null) "Fast Pair Message Stream" else serviceBatterySource,
+                    batterySource = if (headsetBatteryPercent != null) "Android Bluetooth battery broadcast" else serviceBatterySource,
                     audioSessionBindings = audioSessionBindings,
                     raceLog = raceCaptureLog.toList(),
                     ttsStatus = ttsStatus,
@@ -752,8 +767,9 @@ class MainActivity : ComponentActivity() {
                     trebleAir = trebleAir,
                     bassBoostStrength = bassBoostStrength,
                     spatialStrength = spatialStrength
-                ),
-                actions = VerlynProUiActions(
+                )
+                SideEffect { uiStateStore.publish(screenSnapshot) }
+                val actions = remember { VerlynProUiActions(
                     onTabChange = { selectedTab = it },
                     onConnectHeadset = { startConnectionService(VerlynConnectionService.ACTION_FORCE_CONNECT) },
                     onDisconnectHeadset = { startConnectionService(VerlynConnectionService.ACTION_STOP_LINK) },
@@ -948,12 +964,14 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
+                ) }
+                VerlynPremiumApp(
+                    selectedTab = selectedTab,
+                    stateStore = uiStateStore,
+                    actions = actions
                 )
-            )
         }
-        checkPermissionsAndScan()
         if (hasBluetoothConnectPermission() && isJblA2dpRouteActiveNow()) startConnectionService()
-        mainHandler.post(routePoll)
     }
 
     private fun registerBluetoothReceiver() {
@@ -1011,13 +1029,9 @@ class MainActivity : ComponentActivity() {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
-    private fun isJblA2dpRouteActiveNow(): Boolean = runCatching {
-        val manager = audioManager ?: return@runCatching false
-        manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { output ->
-            output.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP &&
-                output.productName.toString().contains("JBL Tune 770NC", ignoreCase = true)
-        }
-    }.getOrDefault(false)
+    @SuppressLint("MissingPermission")
+    private fun isJblA2dpRouteActiveNow(): Boolean =
+        hasBluetoothConnectPermission() && bluetoothMonitor.isConnected(a2dpProxy, headsetProxy)
 
     private fun hasBluetoothPermissions(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
@@ -1153,6 +1167,7 @@ class MainActivity : ComponentActivity() {
             outputRoute = "Output route unavailable on this Android build"
         }
         val jblActive = isJblA2dpRouteActiveNow()
+        // Connection is published only when a JBL Bluetooth profile and the active A2DP route agree.
         a2dpConnected = jblActive
         if (!jblActive) headsetConnected = false
         if (lastAppliedJblRoute != jblActive) {
@@ -1168,7 +1183,7 @@ class MainActivity : ComponentActivity() {
     private fun readNativeHeadsetBattery(device: BluetoothDevice) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !hasBluetoothConnectPermission()) return
         val value = runCatching {
-            device.javaClass.getMethod("getBatteryLevel").invoke(device) as? Int
+            device.batteryLevel
         }.getOrNull()
         if (value != null && value in 0..100) {
             serviceBatteryPercent = value
@@ -2109,9 +2124,10 @@ class MainActivity : ComponentActivity() {
         applyAudioSettings()
         refreshVolume(); refreshClassicState(); refreshOutputRoute()
         refreshQuickSetupStatus()
-        if (adapter != null && hasBluetoothPermissions() && adapter?.isEnabled == true && !scanActive) {
+        if (adapter != null && hasBluetoothPermissions() && adapter?.isEnabled == true) {
             loadPairedDevices()
-            startScan()
+            requestProfileProxies()
+            refreshClassicState()
             if (hasBluetoothConnectPermission() && isJblA2dpRouteActiveNow()) startConnectionService()
         }
     }
@@ -2139,560 +2155,3 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable
-private fun VerlynTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(primary = Blue, background = Ink, surface = Panel, onBackground = Color.White, onSurface = Color.White),
-        content = content
-    )
-}
-
-@Composable
-private fun VerlynApp(
-    selectedTab: Int,
-    onTabChange: (Int) -> Unit,
-    bleState: String,
-    audioConnected: Boolean,
-    a2dpConnected: Boolean,
-    headsetConnected: Boolean,
-    batteryLevel: Int?,
-    rssi: Int?,
-    mtu: Int?,
-    route: String,
-    appStatus: String,
-    scanning: Boolean,
-    devices: List<DeviceRow>,
-    onScan: () -> Unit,
-    onConnect: (BluetoothDevice) -> Unit,
-    onDisconnect: () -> Unit,
-    gains: List<Float>,
-    onGainChange: (Int, Float) -> Unit,
-    preamp: Float,
-    onPreampChange: (Float) -> Unit,
-    eqEnabled: Boolean,
-    onEqEnabledChange: (Boolean) -> Unit,
-    limiterEnabled: Boolean,
-    onLimiterChange: (Boolean) -> Unit,
-    sessionCompatibility: Boolean,
-    onSessionCompatibilityChange: (Boolean) -> Unit,
-    effectStatus: String,
-    selectedPreset: String,
-    onPreset: (String) -> Unit,
-    volume: Int,
-    maxVolume: Int,
-    onVolumeChange: (Int) -> Unit,
-    onMediaKey: (Int) -> Unit,
-    services: List<GattServiceRow>,
-    snapshotCached: Boolean,
-    airohaListening: Boolean,
-    canListenAirohaRx: Boolean,
-    onToggleAirohaListener: () -> Unit,
-    airohaCaptureLog: List<String>,
-    classicSdpUuids: List<UUID>,
-    classicSdpStatus: String,
-    canScanClassicSdp: Boolean,
-    onScanClassicSdp: () -> Unit,
-    inspectorExpanded: Boolean,
-    onInspectorExpanded: (Boolean) -> Unit,
-    onReadCharacteristic: (GattCharacteristicRow) -> Unit,
-    onToggleNotify: (GattCharacteristicRow) -> Unit,
-    onRequestWrite: (GattCharacteristicRow) -> Unit,
-    packetLog: List<String>,
-    onCopyDump: () -> Unit,
-    writeTarget: GattCharacteristicRow?,
-    writeHexInput: String,
-    onWriteHexChange: (String) -> Unit,
-    onConfirmWrite: () -> Unit,
-    onDismissWrite: () -> Unit
-) {
-    Surface(Modifier.fillMaxSize(), color = Ink) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 18.dp)) {
-            Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("VERLYN", fontSize = 25.sp, fontWeight = FontWeight.Black, letterSpacing = 3.sp)
-                    Text("PERSONAL AUDIO COMPANION", color = Muted, fontSize = 9.sp, letterSpacing = 1.5.sp)
-                }
-                Icon(Icons.Filled.Bluetooth, contentDescription = "Bluetooth", tint = Blue, modifier = Modifier.size(27.dp))
-            }
-            Spacer(Modifier.height(12.dp))
-            TabRow(selectedTabIndex = selectedTab, containerColor = Ink, contentColor = Blue) {
-                listOf("Control", "Equalizer", "Inspector").forEachIndexed { index, label ->
-                    Tab(selected = selectedTab == index, onClick = { onTabChange(index) }, text = {
-                        Text(label, fontWeight = if (selectedTab == index) FontWeight.Bold else FontWeight.Normal)
-                    })
-                }
-            }
-            when (selectedTab) {
-                0 -> ControlPage(
-                    bleState, audioConnected, a2dpConnected, headsetConnected, batteryLevel, rssi, mtu,
-                    route, appStatus, scanning, devices, onScan, onConnect, onDisconnect,
-                    volume, maxVolume, onVolumeChange, onMediaKey
-                )
-                1 -> EqualizerPage(
-                    gains, onGainChange, preamp, onPreampChange, eqEnabled, onEqEnabledChange,
-                    limiterEnabled, onLimiterChange, sessionCompatibility, onSessionCompatibilityChange,
-                    effectStatus, selectedPreset, onPreset
-                )
-                else -> InspectorPage(
-                    bleState, services, snapshotCached, airohaListening, canListenAirohaRx,
-                    onToggleAirohaListener, airohaCaptureLog, classicSdpUuids, classicSdpStatus,
-                    canScanClassicSdp, onScanClassicSdp, inspectorExpanded, onInspectorExpanded,
-                    onReadCharacteristic, onToggleNotify, onRequestWrite, packetLog, onCopyDump
-                )
-            }
-        }
-    }
-    if (writeTarget != null) {
-        AlertDialog(
-            onDismissRequest = onDismissWrite,
-            title = { Text("Safe Hex Write") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Characteristic ${writeTarget.uuid}", color = Muted, fontSize = 12.sp)
-                    Text("Only send bytes you understand. The device may interpret this as a proprietary command.", fontSize = 12.sp)
-                    OutlinedTextField(
-                        value = writeHexInput,
-                        onValueChange = onWriteHexChange,
-                        label = { Text("Hex bytes") },
-                        placeholder = { Text("01 FF 0A") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
-                        singleLine = true
-                    )
-                }
-            },
-            confirmButton = { TextButton(onClick = onConfirmWrite) { Text("Confirm & Send", color = Blue) } },
-            dismissButton = { TextButton(onClick = onDismissWrite) { Text("Cancel") } },
-            containerColor = Panel
-        )
-    }
-}
-
-@Composable
-private fun ControlPage(
-    bleState: String,
-    audioConnected: Boolean,
-    a2dpConnected: Boolean,
-    headsetConnected: Boolean,
-    batteryLevel: Int?,
-    rssi: Int?,
-    mtu: Int?,
-    route: String,
-    appStatus: String,
-    scanning: Boolean,
-    devices: List<DeviceRow>,
-    onScan: () -> Unit,
-    onConnect: (BluetoothDevice) -> Unit,
-    onDisconnect: () -> Unit,
-    volume: Int,
-    maxVolume: Int,
-    onVolumeChange: (Int) -> Unit,
-    onMediaKey: (Int) -> Unit
-) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(22.dp)) {
-            Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Headphones, contentDescription = null, tint = Blue, modifier = Modifier.size(30.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("JBL TUNE 770NC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text("Bluetooth audio + BLE control are monitored independently", color = Muted, fontSize = 10.sp)
-                    }
-                    StatusPill(bleState, if (bleState == "CONNECTED") Green else if (bleState == "CONNECTING") Blue else Muted)
-                }
-                HorizontalDivider(color = PanelSoft)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("AUDIO: ${if (audioConnected) "CONNECTED" else "DISCONNECTED"}", color = if (audioConnected) Green else Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        Text("A2DP ${if (a2dpConnected) "connected" else "off"} · Headset ${if (headsetConnected) "connected" else "off"}", color = Muted, fontSize = 10.sp)
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text("BLE GATT: $bleState", color = if (bleState == "CONNECTED") Green else if (bleState == "CONNECTING") Blue else Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        Text("MTU ${mtu ?: "—"}", color = Muted, fontSize = 10.sp)
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TelemetryItem("BATTERY", batteryLevel?.let { "$it%" } ?: "Unavailable")
-                    TelemetryItem("RSSI", rssi?.let { "$it dBm" } ?: "Unavailable")
-                    TelemetryItem("TRANSPORT", buildString {
-                        if (bleState == "CONNECTED") append("BLE")
-                        if (audioConnected) { if (isNotEmpty()) append(" + "); append("Audio") }
-                        if (isEmpty()) append("None")
-                    })
-                }
-                Text(route, color = Muted, fontSize = 11.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            val target = devices.filter { it.isJbl }.sortedBy { if (it.name.contains("-LE", true)) 0 else 1 }.firstOrNull()
-                            if (target != null) onConnect(target.device)
-                        },
-                        enabled = bleState != "CONNECTING" && bleState != "CONNECTED",
-                        colors = ButtonDefaults.buttonColors(containerColor = Blue),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Connect BLE") }
-                    OutlinedButton(onClick = onDisconnect, enabled = bleState != "DISCONNECTED", modifier = Modifier.weight(1f)) { Text("Disconnect") }
-                }
-                Text(appStatus, color = Muted, fontSize = 11.sp)
-            }
-        }
-
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
-            Column(Modifier.fillMaxWidth().padding(15.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text("PRECISION MEDIA & VOLUME", fontWeight = FontWeight.Bold, letterSpacing = 1.sp, fontSize = 12.sp)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Music volume", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Text("$volume / $maxVolume", color = Color.White, fontWeight = FontWeight.Bold)
-                }
-                Slider(value = volume.toFloat(), onValueChange = { onVolumeChange(it.toInt()) }, valueRange = 0f..maxVolume.toFloat().coerceAtLeast(1f), steps = (maxVolume - 1).coerceAtLeast(0))
-                Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
-                    IconButton(onClick = { onMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) }) { Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = Blue) }
-                    IconButton(onClick = { onMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }) { Icon(Icons.Filled.PlayArrow, contentDescription = "Play or pause", tint = Blue) }
-                    IconButton(onClick = { onMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT) }) { Icon(Icons.Filled.SkipNext, contentDescription = "Next", tint = Blue) }
-                }
-                Text("Media keys are dispatched to Android's current media-key consumer.", color = Muted, fontSize = 10.sp)
-            }
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("NEARBY & PAIRED DEVICES", fontWeight = FontWeight.Bold, letterSpacing = 1.sp, modifier = Modifier.weight(1f), fontSize = 12.sp)
-            TextButton(onClick = onScan, enabled = !scanning) {
-                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(4.dp)); Text(if (scanning) "SCANNING" else "SCAN")
-            }
-        }
-        val sortedDevices = devices.sortedWith(compareBy<DeviceRow> { if (it.isJbl) 0 else 1 }.thenBy { if (it.name.contains("-LE", true)) 0 else 1 }.thenBy { it.name.lowercase(Locale.US) })
-        if (sortedDevices.isEmpty()) Text("No devices found yet.", color = Muted, fontSize = 12.sp)
-        else sortedDevices.take(40).forEach { device ->
-            Card(
-                modifier = Modifier.fillMaxWidth().then(if (device.isJbl) Modifier.clickable { onConnect(device.device) } else Modifier),
-                colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(15.dp)
-            ) {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Bluetooth, contentDescription = null, tint = if (device.isJbl) Blue else Muted)
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(device.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text("${device.address} · ${if (device.paired) "Paired" else "Nearby"} · ${device.rssi?.let { "$it dBm" } ?: "RSSI —"}", color = Muted, fontSize = 10.sp)
-                    }
-                    if (device.isJbl) Text("CONNECT", color = Blue, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun EqualizerPage(
-    gains: List<Float>, onGainChange: (Int, Float) -> Unit,
-    preamp: Float, onPreampChange: (Float) -> Unit,
-    eqEnabled: Boolean, onEqEnabledChange: (Boolean) -> Unit,
-    limiterEnabled: Boolean, onLimiterChange: (Boolean) -> Unit,
-    sessionCompatibility: Boolean, onSessionCompatibilityChange: (Boolean) -> Unit,
-    effectStatus: String, selectedPreset: String, onPreset: (String) -> Unit
-) {
-    val labels = listOf("31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz")
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp)) {
-            Column(Modifier.fillMaxWidth().padding(15.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("10-BAND DYNAMICS EQ", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                        Text("Native Android audio effect · API 28+", color = Muted, fontSize = 10.sp)
-                    }
-                    Switch(checked = eqEnabled, onCheckedChange = onEqEnabledChange)
-                }
-                StatusPill(effectStatus, if (effectStatus.startsWith("Active")) Green else Muted)
-                Text("EQ control: ${if (eqEnabled) "Enabled" else "Bypassed"}", color = Muted, fontSize = 11.sp)
-            }
-        }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("QUICK PRESETS", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                listOf(listOf("Flat", "Deep Bass", "Vocal Boost"), listOf("Club", "Studio", "Custom")).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
-                        row.forEach { preset ->
-                            if (preset == "Custom") {
-                                OutlinedButton(
-                                    onClick = { onPreset("Custom") },
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 4.dp),
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF27272A)),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFE4E4E7))
-                                ) { Text(preset, fontSize = 10.sp, color = Color(0xFFE4E4E7)) }
-                            } else {
-                                val selected = selectedPreset == preset
-                                Button(
-                                    onClick = { onPreset(preset) },
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 4.dp),
-                                    border = if (selected) null else androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF27272A)),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (selected) Blue else PanelSoft,
-                                        contentColor = if (selected) Color.White else Color(0xFFE4E4E7)
-                                    )
-                                ) { Text(preset, fontSize = 10.sp, color = if (selected) Color.White else Color(0xFFE4E4E7)) }
-                            }
-                        }
-                    }
-                }
-                Text("Selected: $selectedPreset", color = Muted, fontSize = 10.sp)
-            }
-        }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text("PREAMP INPUT GAIN", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Slider(value = preamp, onValueChange = onPreampChange, valueRange = -12f..12f, steps = 23, modifier = Modifier.weight(1f))
-                    Text("${"%.1f".format(Locale.US, preamp)} dB", modifier = Modifier.width(64.dp), color = Blue, fontSize = 11.sp)
-                }
-                HorizontalDivider(color = PanelSoft)
-                labels.forEachIndexed { index, label ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(label, modifier = Modifier.width(53.dp), fontSize = 11.sp, color = Muted)
-                        Slider(value = gains[index], onValueChange = { onGainChange(index, it) }, valueRange = -12f..12f, steps = 23, modifier = Modifier.weight(1f))
-                        Text("${if (gains[index] > 0) "+" else ""}${"%.1f".format(Locale.US, gains[index])}", modifier = Modifier.width(45.dp), color = Blue, fontSize = 10.sp)
-                    }
-                }
-            }
-        }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("OUTPUT LIMITER", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        Text("DynamicsProcessing end-stage limiter (-1 dBFS threshold)", color = Muted, fontSize = 10.sp)
-                    }
-                    Switch(checked = limiterEnabled, onCheckedChange = onLimiterChange)
-                }
-                HorizontalDivider(color = PanelSoft)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("SESSION COMPATIBILITY MODE", fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                        Text("Attach DynamicsProcessing when an app opens an audio-effect session.", color = Muted, fontSize = 10.sp)
-                    }
-                    Switch(checked = sessionCompatibility, onCheckedChange = onSessionCompatibilityChange)
-                }
-            }
-        }
-        Text("Bluetooth note: Android audio effects are session/routing dependent. A reported active effect does not guarantee every OEM Bluetooth path applies processing to every codec.", color = Muted, fontSize = 10.sp)
-    }
-}
-
-@Composable
-private fun InspectorPage(
-    bleState: String,
-    services: List<GattServiceRow>,
-    snapshotCached: Boolean,
-    airohaListening: Boolean,
-    canListenAirohaRx: Boolean,
-    onToggleAirohaListener: () -> Unit,
-    airohaCaptureLog: List<String>,
-    classicSdpUuids: List<UUID>,
-    classicSdpStatus: String,
-    canScanClassicSdp: Boolean,
-    onScanClassicSdp: () -> Unit,
-    inspectorExpanded: Boolean,
-    onInspectorExpanded: (Boolean) -> Unit,
-    onReadCharacteristic: (GattCharacteristicRow) -> Unit,
-    onToggleNotify: (GattCharacteristicRow) -> Unit,
-    onRequestWrite: (GattCharacteristicRow) -> Unit,
-    packetLog: List<String>,
-    onCopyDump: () -> Unit
-) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("PROTOCOL INSPECTOR & DIAGNOSTICS", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        Text("BLE GATT: $bleState", color = if (bleState == "CONNECTED") Green else Muted, fontSize = 11.sp)
-                    }
-                    TextButton(onClick = onCopyDump) {
-                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("COPY DUMP")
-                    }
-                }
-                Text("Read, notify and write controls are driven by the remote characteristic properties. Safe Hex Write always requires confirmation.", color = Muted, fontSize = 10.sp)
-                Text(
-                    if (snapshotCached || bleState == "DISCONNECTED") "Last Discovered Snapshot (Cached)" else "Live GATT snapshot",
-                    color = if (snapshotCached || bleState == "DISCONNECTED") Blue else Green,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("AIROHA RACE · PASSIVE RX LISTENER", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        Text(
-                            if (airohaListening) "Listening for RX notifications — press the physical ANC / Ambient Aware button"
-                            else if (canListenAirohaRx) "Ready · notification-only capture; no Airoha TX payload writes"
-                            else "Connect to JBL Tune 770NC-LE and discover the Airoha RACE service",
-                            color = if (airohaListening) Green else Muted,
-                            fontSize = 10.sp
-                        )
-                    }
-                    Switch(
-                        checked = airohaListening,
-                        onCheckedChange = { onToggleAirohaListener() },
-                        enabled = canListenAirohaRx
-                    )
-                }
-                Text("Only RX 43484152-2DAB-3141-6972-6F6861424C45 is subscribed. VERLYN never sends unverified RACE commands.", color = Muted, fontSize = 9.sp)
-                Text("AIROHA RX CAPTURE · ${airohaCaptureLog.size} PACKET(S)", color = Blue, fontWeight = FontWeight.SemiBold, fontSize = 10.sp)
-                if (airohaCaptureLog.isEmpty()) {
-                    Text("No Airoha RX packets captured yet.", color = Muted, fontSize = 10.sp)
-                } else {
-                    airohaCaptureLog.take(100).forEach { line ->
-                        Text(line, color = Color(0xFFC5D0DE), fontSize = 9.sp, lineHeight = 13.sp)
-                        HorizontalDivider(color = PanelSoft)
-                    }
-                }
-            }
-        }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text("CLASSIC RFCOMM / SDP SCANNER", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Button(
-                    onClick = onScanClassicSdp,
-                    enabled = canScanClassicSdp,
-                    colors = ButtonDefaults.buttonColors(containerColor = Blue)
-                ) { Text("SCAN CLASSIC RFCOMM / SDP UUIDS") }
-                Text(classicSdpStatus, color = Muted, fontSize = 10.sp)
-                if (classicSdpUuids.isEmpty()) {
-                    Text("No Classic Service UUIDs captured yet.", color = Muted, fontSize = 10.sp)
-                } else {
-                    classicSdpUuids.forEach { uuid ->
-                        Text("CLASSIC SERVICE UUID  $uuid", color = Color(0xFFE4E4E7), fontSize = 10.sp)
-                    }
-                }
-            }
-        }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                Row(Modifier.fillMaxWidth().clickable { onInspectorExpanded(!inspectorExpanded) }, verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "${if (snapshotCached || bleState == "DISCONNECTED") "LAST DISCOVERED SNAPSHOT (CACHED)" else "DISCOVERED GATT SERVICES"} (${services.size})",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(if (inspectorExpanded) "COLLAPSE" else "EXPAND", color = Blue, fontSize = 9.sp)
-                }
-                if (inspectorExpanded) {
-                    if (services.isEmpty()) Text("Connect to the JBL Tune 770NC-LE to discover services.", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 12.dp))
-                    services.forEach { service ->
-                        Card(colors = CardDefaults.cardColors(containerColor = PanelSoft), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().padding(top = 9.dp)) {
-                            Column(Modifier.fillMaxWidth().padding(10.dp)) {
-                                Row(Modifier.fillMaxWidth().clickable { service.expanded = !service.expanded }, verticalAlignment = Alignment.CenterVertically) {
-                                    Text(serviceDisplayName(service.uuid), color = Blue, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                                    Text(service.uuid.toString(), color = Color.White, fontSize = 9.sp)
-                                    Text(if (service.expanded) "−" else "+", color = Blue)
-                                }
-                                if (service.expanded) service.characteristics.forEach { row ->
-                                    CharacteristicCard(
-                                        row,
-                                        bleState == "CONNECTED",
-                                        onReadCharacteristic,
-                                        onToggleNotify,
-                                        onRequestWrite
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("LIVE OPERATION & PACKET LOG", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Text("Newest entries first · ${packetLog.size} captured events", color = Muted, fontSize = 10.sp)
-                if (packetLog.isEmpty()) Text("No GATT operations captured yet.", color = Muted, fontSize = 11.sp)
-                else packetLog.take(120).forEach { line -> Text(line, color = Color(0xFFC5D0DE), fontSize = 9.sp, lineHeight = 13.sp); HorizontalDivider(color = PanelSoft) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CharacteristicCard(
-    row: GattCharacteristicRow,
-    interactionsEnabled: Boolean,
-    onRead: (GattCharacteristicRow) -> Unit,
-    onNotify: (GattCharacteristicRow) -> Unit,
-    onWrite: (GattCharacteristicRow) -> Unit
-) {
-    val props = row.properties
-    val canRead = props and BluetoothGattCharacteristic.PROPERTY_READ != 0
-    val isProtectedAirohaTx = row.serviceUuid == AirohaRaceServiceUuid && row.uuid == AirohaTxCharacteristicUuid
-    val canWrite = !isProtectedAirohaTx && props and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-    val isDedicatedAirohaRx = row.serviceUuid == AirohaRaceServiceUuid && row.uuid == AirohaRxCharacteristicUuid
-    val canNotify = !isDedicatedAirohaRx && props and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-        Text("CHARACTERISTIC ${row.uuid}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
-            propertyNames(props).forEach { property ->
-                Surface(color = Color(0xFF24344D), shape = RoundedCornerShape(5.dp)) {
-                    Text(property, color = Color(0xFF9EC3FF), fontSize = 8.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 3.dp))
-                }
-            }
-        }
-        Text("Value HEX: ${row.valueHex}", color = Blue, fontSize = 9.sp, modifier = Modifier.padding(top = 5.dp))
-        Text("Value UTF-8: ${row.valueText}", color = Muted, fontSize = 9.sp)
-        val descriptors = row.descriptorUuids
-        Text(if (descriptors.isEmpty()) "Descriptors: none" else "Descriptors: ${descriptors.joinToString { it.toString() }}", color = Muted, fontSize = 8.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(top = 4.dp)) {
-            if (interactionsEnabled && canRead) OutlinedButton(onClick = { onRead(row) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 1.dp)) { Text("READ", fontSize = 9.sp) }
-            if (interactionsEnabled && canNotify) OutlinedButton(onClick = { onNotify(row) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 1.dp)) { Text(if (row.notificationsEnabled) "STOP NOTIFY" else "NOTIFY / INDICATE", fontSize = 9.sp) }
-            if (interactionsEnabled && canWrite) Button(onClick = { onWrite(row) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 1.dp), colors = ButtonDefaults.buttonColors(containerColor = Blue)) { Text("SAFE HEX WRITE", fontSize = 9.sp) }
-        }
-        HorizontalDivider(color = Color(0xFF303A49), modifier = Modifier.padding(top = 8.dp))
-    }
-}
-
-@Composable
-private fun StatusPill(label: String, color: Color) {
-    Surface(color = color.copy(alpha = 0.13f), shape = RoundedCornerShape(30.dp)) {
-        Text(label, color = color, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp))
-    }
-}
-
-@Composable
-private fun RowScope.TelemetryItem(label: String, value: String) {
-    Column(Modifier.weight(1f)) {
-        Text(label, color = Muted, fontSize = 8.sp, letterSpacing = 1.sp)
-        Text(value, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
-private fun serviceDisplayName(uuid: UUID): String = when (uuid) {
-    AirohaRaceServiceUuid -> "Airoha RACE"
-    GoogleFastPairServiceUuid -> "Google Fast Pair"
-    AmazonAmaServiceUuid -> "Amazon Alexa AMA"
-    DultServiceUuid -> "DULT Tracker"
-    UUID.fromString("00001800-0000-1000-8000-00805f9b34fb") -> "Generic Access"
-    UUID.fromString("00001801-0000-1000-8000-00805f9b34fb") -> "Generic Attribute"
-    UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb") -> "Device Information"
-    else -> "Vendor / Bluetooth service"
-}
-
-private fun propertyNames(properties: Int): List<String> = buildList {
-    if (properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) add("READ")
-    if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) add("WRITE")
-    if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) add("WRITE_NO_RESPONSE")
-    if (properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) add("NOTIFY")
-    if (properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) add("INDICATE")
-    if (isEmpty()) add("NO STANDARD PROPERTIES")
-}
-
-private fun ByteArray.toHexString(): String = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
-
-private fun parseHex(source: String): ByteArray? {
-    val cleaned = source.replace(Regex("(?i)0x"), "").replace(Regex("[^0-9a-fA-F]"), "")
-    if (cleaned.isEmpty() || cleaned.length % 2 != 0) return null
-    return try { ByteArray(cleaned.length / 2) { index -> cleaned.substring(index * 2, index * 2 + 2).toInt(16).toByte() } }
-    catch (_: NumberFormatException) { null }
-}

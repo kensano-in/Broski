@@ -1,4 +1,4 @@
-package com.verlyn.audio
+package com.verlyn.audio.smart
 
 /** Broadcast identifiers for Verlyn's Smart/Inspector status channel; no key listener exists. */
 object VerlynSmartButtonService {

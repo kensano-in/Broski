@@ -12,8 +12,8 @@ android {
         applicationId = "com.verlyn.audio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "0.4.2"
+        versionCode = 15
+        versionName = "0.5.0"
     }
 
     buildFeatures { compose = true }
@@ -44,5 +44,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.0")
     implementation("androidx.datastore:datastore-preferences:1.1.7")
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

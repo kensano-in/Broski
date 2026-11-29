@@ -1,4 +1,20 @@
-package com.verlyn.audio
+package com.verlyn.audio.service
+
+import com.verlyn.audio.MainActivity
+import com.verlyn.audio.R
+import com.verlyn.audio.VerlynApplication
+import com.verlyn.audio.audio.SleepTimerController
+import com.verlyn.audio.audio.VerlynAudioRuntime
+import com.verlyn.audio.bluetooth.AirohaRaceClient
+import com.verlyn.audio.bluetooth.AirohaRaceState
+import com.verlyn.audio.bluetooth.BluetoothMonitor
+import com.verlyn.audio.bluetooth.ClassicRfcommEngine
+import com.verlyn.audio.data.EqPreset
+import com.verlyn.audio.data.EqPresetStore
+import com.verlyn.audio.data.VerlynPreferences
+import com.verlyn.audio.smart.CommandModeController
+import com.verlyn.audio.smart.VerlynTtsSpeaker
+import com.verlyn.audio.smart.VerlynVolumeChangeGuard
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -40,7 +56,7 @@ class VerlynConnectionService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var rfcomm: ClassicRfcommEngine
     private lateinit var race: AirohaRaceClient
-    private lateinit var voiceAnnouncer: VoiceAnnouncer
+    private lateinit var voiceAnnouncer: VerlynTtsSpeaker
     private lateinit var audioManager: AudioManager
     private var target: BluetoothDevice? = null
     private var battery: Int? = null
@@ -53,23 +69,22 @@ class VerlynConnectionService : Service() {
     private var noiseModes = emptyList<String>()
     private var linkStatus = "Monitoring Bluetooth"
     private val stopped = AtomicBoolean(false)
-    private var lastBluetoothBatteryAt = 0L
     private var headsetVolumeReceiverRegistered = false
-    private enum class CommandMode { IDLE, COMMAND_WINDOW, EQ_SCROLL_MODE }
-    private var commandMode = CommandMode.IDLE
+    private var commandMode = CommandModeController.State.IDLE
     private var savedCommandVolume = -1
     private var commandSpeechPending = false
     private var commandEqPreviewPending = false
     private var pendingCommandDirection = 0
     private var pendingCommandTap: Runnable? = null
     private var previewPauseTask: Runnable? = null
-    private var sleepTimerEndsAt = 0L
-    private var sleepTimerStartVolume = 0
-    private var sleepTimerTask: Runnable? = null
     private var pingAudioTrack: android.media.AudioTrack? = null
     private var pingStopTask: Runnable? = null
     private val commandTapWindowMs = 380L
     private val commandWindowTimeout = Runnable { onCommandWindowTimeout() }
+    private val preferences by lazy { VerlynPreferences(this).sharedPreferences }
+    private lateinit var bluetoothMonitor: BluetoothMonitor
+    private lateinit var sleepTimerController: SleepTimerController
+    private lateinit var audioDeviceCallback: android.media.AudioDeviceCallback
     private var a2dpProxy: BluetoothA2dp? = null
     private var headsetProxy: BluetoothHeadset? = null
     private val activeAudioSessions = LinkedHashMap<Int, String>()
@@ -80,19 +95,6 @@ class VerlynConnectionService : Service() {
     private var lastJblRouteState: Boolean? = null
     @Volatile private var activeCodecStatus: String = "Unavailable"
     @Volatile private var rfcommProbeStatus: String = "Not probed"
-
-    private val routePoll = object : Runnable {
-        override fun run() {
-            val active = isJblAudioRouteActive()
-            if (lastJblRouteState != active) {
-                lastJblRouteState = active
-                VerlynAudioRuntime.get(this@VerlynConnectionService).setRouteActive(active)
-                syncHeadsetVolumeReceiver()
-            }
-            syncHeadsetVolumeReceiver()
-            main.postDelayed(this, 1_500L)
-        }
-    }
 
     private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -130,8 +132,7 @@ class VerlynConnectionService : Service() {
                     if (level in 0..100) {
                         battery = level
                         batterySource = "Android Bluetooth battery broadcast"
-                        lastBluetoothBatteryAt = SystemClock.elapsedRealtime()
-                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("headset_battery_percent", level).apply()
+                            preferences.edit().putInt("headset_battery_percent", level).apply()
                         publishState()
                     }
                 }
@@ -153,7 +154,7 @@ class VerlynConnectionService : Service() {
 
     private val auxiliaryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            val prefs = preferences
             val engine = VerlynAudioRuntime.get(this@VerlynConnectionService)
             engine.setBassBoost(prefs.getBoolean("bass_boost_enabled", false))
             engine.setSpatial(prefs.getBoolean("spatial_enabled", false))
@@ -189,6 +190,13 @@ class VerlynConnectionService : Service() {
         super.onCreate()
         createNotificationChannel()
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        bluetoothMonitor = BluetoothMonitor(this)
+        sleepTimerController = SleepTimerController(main, ::setCommandVolume, ::onSleepTimerCompleted)
+        audioDeviceCallback = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = reconcileConnectionState()
+            override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = reconcileConnectionState()
+        }
+        runCatching { audioManager.registerAudioDeviceCallback(audioDeviceCallback, main) }
         val bluetoothManager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         val bluetoothAdapter = bluetoothManager.adapter
         runCatching { VerlynAudioRuntime.get(this) }
@@ -198,7 +206,7 @@ class VerlynConnectionService : Service() {
             appendRaceLog(line)
             publishState()
         } }
-        voiceAnnouncer = VoiceAnnouncer(
+        voiceAnnouncer = VerlynTtsSpeaker(
             this,
             onUtteranceFinished = { main.post { onCommandSpeechFinished() } },
             onStatus = { line -> main.post {
@@ -218,7 +226,7 @@ class VerlynConnectionService : Service() {
                 if (level != null) main.post {
                     battery = level
                     batterySource = "Fast Pair Battery Updated event"
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("headset_battery_percent", level).apply()
+                    preferences.edit().putInt("headset_battery_percent", level).apply()
                     publishState()
                 }
             },
@@ -237,7 +245,6 @@ class VerlynConnectionService : Service() {
             .onFailure { appendRaceLog("Audio receiver startup failed · " + (it.message ?: "unknown")) }
         runCatching { registerPlaybackCallback() }
             .onFailure { appendRaceLog("Playback callback startup failed · " + (it.message ?: "unknown")) }
-        main.post(routePoll)
 
         bluetoothAdapter?.let { adapter ->
             runCatching {
@@ -246,7 +253,6 @@ class VerlynConnectionService : Service() {
                 if (level in 0..100) {
                     battery = level
                     batterySource = "Android Bluetooth battery broadcast"
-                    lastBluetoothBatteryAt = SystemClock.elapsedRealtime()
                 }
             }
             runCatching { adapter.getProfileProxy(this, profileListener, BluetoothProfile.A2DP) }
@@ -284,7 +290,7 @@ class VerlynConnectionService : Service() {
         if (!startForegroundCompat(startId, data?.action)) return START_NOT_STICKY
         when (data?.action) {
             ACTION_FORCE_CONNECT -> {
-                ensureTarget()?.let { connectFastPair(it) }
+                ensureTarget()?.let { if (isJblAudioRouteActive()) handleConnected(it) else linkStatus = "Waiting for JBL Tune 770NC audio route" }
             }
             ACTION_STOP_LINK, ACTION_MANUAL_RFCOMM_DISCONNECT -> {
                 rfcomm.disconnect()
@@ -350,9 +356,9 @@ class VerlynConnectionService : Service() {
             ACTION_AUDIO_SETTINGS_CHANGED -> reapplyAudioSettings()
             ACTION_COMMAND_ASSIST -> handleAssistantCommand()
             ACTION_COMMAND_BRIEFING -> {
-                if (commandMode == CommandMode.IDLE) {
+                if (commandMode == CommandModeController.State.IDLE) {
                     savedCommandVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    commandMode = CommandMode.COMMAND_WINDOW
+                    commandMode = CommandModeController.enterCommandWindow(commandMode)
                     voiceAnnouncer.beginCommandSession()
                     syncHeadsetVolumeReceiver()
                     appendRaceLog("COMMAND MODE · IDLE → COMMAND_WINDOW · notification briefing")
@@ -414,28 +420,6 @@ class VerlynConnectionService : Service() {
         stopSelf()
     }
 
-    private fun hasLiveBluetoothBatteryBroadcast(): Boolean =
-        batterySource == "Android Bluetooth battery broadcast" &&
-            battery in 0..100 &&
-            SystemClock.elapsedRealtime() - lastBluetoothBatteryAt <= BATTERY_BROADCAST_FRESH_MS
-
-    @SuppressLint("MissingPermission")
-    private fun connectFastPair(device: BluetoothDevice) {
-        if (stopped.get()) return
-        if (hasLiveBluetoothBatteryBroadcast()) {
-            linkStatus = "Fast Pair RFCOMM skipped · Android Bluetooth battery broadcast is live"
-            publishState()
-            return
-        }
-        if (race.isBusy()) {
-            linkStatus = "Fast Pair RFCOMM blocked · RACE owns the Classic socket"
-            publishState()
-            return
-        }
-        if (rfcomm.connectedUuid() == ClassicRfcommEngine.FAST_PAIR_MESSAGE_STREAM_UUID) return
-        rfcomm.connect(device, ClassicRfcommEngine.FAST_PAIR_MESSAGE_STREAM_UUID, "Fast Pair battery stream")
-    }
-
     @SuppressLint("MissingPermission")
     private fun connectManualRfcomm(uuidValue: String) {
         if (race.isBusy()) {
@@ -461,7 +445,6 @@ class VerlynConnectionService : Service() {
             ClassicRfcommEngine.AIROHA_SDP_RACE_UUID -> "Airoha RACE SDP SPP"
             ClassicRfcommEngine.HARMAN_CLASSIC_SPP_UUID -> "Harman Classic SPP"
             ClassicRfcommEngine.HARMAN_VOICE_SPP_UUID -> "Harman Voice SPP"
-            ClassicRfcommEngine.FAST_PAIR_MESSAGE_STREAM_UUID -> "Fast Pair Message Stream"
             else -> "Manual RFCOMM endpoint"
         }
         rfcomm.connect(device, uuid, label)
@@ -493,30 +476,16 @@ class VerlynConnectionService : Service() {
     @SuppressLint("MissingPermission")
     private fun readNativeBattery(device: BluetoothDevice) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !hasBluetoothConnectPermission()) return
-        val value = runCatching {
-            device.javaClass.getMethod("getBatteryLevel").invoke(device) as? Int
-        }.getOrNull()
+        val value = runCatching { device.batteryLevel }.getOrNull()
         if (value != null && value in 0..100 && batterySource != "Fast Pair Battery Updated event") {
             battery = value
             batterySource = "Android Bluetooth device metadata"
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("headset_battery_percent", value).apply()
+            preferences.edit().putInt("headset_battery_percent", value).apply()
             publishState()
         }
     }
 
-    private fun isJblAudioRouteActive(): Boolean {
-        return runCatching {
-            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { output ->
-                (output.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || output.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) &&
-                    output.productName.toString().contains("JBL Tune 770NC", true)
-            }
-        }.getOrDefault(false)
-    }
-
     @SuppressLint("MissingPermission")
-    private fun findPairedJbl(adapter: android.bluetooth.BluetoothAdapter): BluetoothDevice? {
-        val bonded = adapter.bondedDevices
-        return bonded.firstOrNull { safeAddress(it).equals(PREFERRED_JBL_ADDRESS, true) }
             ?: bonded.firstOrNull { isJbl(safeName(it)) && !safeName(it).contains("-LE", true) }
     }
 
@@ -544,8 +513,9 @@ class VerlynConnectionService : Service() {
     private fun notification(): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_verlyn)
-            .setContentTitle("VERLYN · JBL Tune 770NC")
-            .setContentText((battery?.let { "Battery " + it + "% · " } ?: "Battery unavailable · ") + "Audio companion active")
+            .setContentTitle("JBL Tune 770NC")
+            .setContentText((battery?.let { "$it%" } ?: "Battery unavailable") + " · " +
+                preferences.getString("preset", "Flat").orEmpty())
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -573,6 +543,12 @@ class VerlynConnectionService : Service() {
 
     private fun startForegroundCompat(startId: Int, action: String?): Boolean {
         val n = notification()
+        // Never keep a foreground host alive without the verified JBL Bluetooth profile + A2DP route.
+        if (!hasBluetoothConnectPermission() || !isJblAudioRouteActive()) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelfResult(startId)
+            return false
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return runCatching {
                 startForeground(NOTIFICATION_ID, n)
@@ -584,22 +560,9 @@ class VerlynConnectionService : Service() {
             }
         }
 
-        val requestedBluetoothOperation = action in setOf(
-            ACTION_FORCE_CONNECT, ACTION_MANUAL_RFCOMM_CONNECT, ACTION_MANUAL_RFCOMM_SEND,
-            ACTION_SET_NOISE_MODE, ACTION_POWER_OFF_HEADSET, ACTION_COMPANION_APPEARED,
-            ACTION_PROBE_RFCOMM_UUIDS
-        )
-        var typeMask = 0
-        if (hasBluetoothConnectPermission() && (isJblA2dpRouteActive() || requestedBluetoothOperation)) {
-            typeMask = typeMask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        }
+        var typeMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         if (hasActiveMediaPlayback()) {
             typeMask = typeMask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-        }
-        if (typeMask == 0) {
-            appendRaceLog("Foreground start skipped · no active JBL connection or media playback; waiting in standby")
-            stopSelfResult(startId)
-            return false
         }
         return try {
             startForeground(NOTIFICATION_ID, n, typeMask)
@@ -667,6 +630,24 @@ class VerlynConnectionService : Service() {
         publishState()
     }
 
+    @SuppressLint("MissingPermission")
+    private fun isJblAudioRouteActive(): Boolean =
+        bluetoothMonitor.isConnected(a2dpProxy, headsetProxy, target)
+
+    @SuppressLint("MissingPermission")
+    private fun reconcileConnectionState() {
+        val connected = isJblAudioRouteActive()
+        if (connected) {
+            if (lastJblRouteState != true) {
+                lastJblRouteState = true
+                ensureTarget()?.let { handleConnected(it) }
+            }
+        } else if (lastJblRouteState == true) {
+            lastJblRouteState = false
+            handleDisconnected()
+        }
+    }
+
     private fun registerBluetoothReceiver() {
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
@@ -680,16 +661,11 @@ class VerlynConnectionService : Service() {
         ContextCompat.registerReceiver(this, bluetoothReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
     }
 
-    private fun isJblA2dpRouteActive(): Boolean = runCatching {
-        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { output ->
-            output.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP &&
-                output.productName.toString().contains("JBL Tune 770NC", true)
-        }
-    }.getOrDefault(false)
+    private fun isJblA2dpRouteActive(): Boolean = isJblAudioRouteActive()
 
     /** Normal mode never subscribes to system volume broadcasts. */
     private fun syncHeadsetVolumeReceiver() {
-        val shouldRegister = commandMode != CommandMode.IDLE && isJblA2dpRouteActive()
+        val shouldRegister = commandMode != CommandModeController.State.IDLE && isJblA2dpRouteActive()
         if (shouldRegister && !headsetVolumeReceiverRegistered) {
             runCatching {
                 ContextCompat.registerReceiver(
@@ -708,7 +684,7 @@ class VerlynConnectionService : Service() {
     }
 
     private fun handleHeadsetVolumeChanged(intent: Intent) {
-        if (commandMode == CommandMode.IDLE) return
+        if (commandMode == CommandModeController.State.IDLE) return
         if (intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1) != AudioManager.STREAM_MUSIC) return
         val now = SystemClock.elapsedRealtime()
         if (VerlynVolumeChangeGuard.shouldIgnore(now)) return
@@ -718,7 +694,7 @@ class VerlynConnectionService : Service() {
         val direction = if (current > previous) 1 else -1
         restoreCommandVolume()
         appendRaceLog("COMMAND INPUT · " + if (direction > 0) "VOL+" else "VOL-")
-        if (commandMode == CommandMode.EQ_SCROLL_MODE) {
+        if (commandMode == CommandModeController.State.EQ_SCROLL_MODE) {
             previewPauseTask?.let { main.removeCallbacks(it) }
             moveEqPreset(direction)
             return
@@ -750,7 +726,7 @@ class VerlynConnectionService : Service() {
     private fun restoreCommandVolume() {
         if (savedCommandVolume < 0) return
         val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val restored = savedCommandVolume.coerceIn(0, maxVolume)
+        val restored = CommandModeController.restoreVolume(savedCommandVolume, maxVolume) ?: return
         if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != restored) {
             VerlynVolumeChangeGuard.markProgrammaticChange()
             runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restored, 0) }
@@ -760,15 +736,15 @@ class VerlynConnectionService : Service() {
 
     private fun handleAssistantCommand() {
         when (commandMode) {
-            CommandMode.IDLE -> enterCommandWindow()
-            CommandMode.COMMAND_WINDOW -> runConfiguredCommand("command_center_long_hold", "speak_full_briefing")
-            CommandMode.EQ_SCROLL_MODE -> lockEqScrollMode()
+            CommandModeController.State.IDLE -> enterCommandWindow()
+            CommandModeController.State.COMMAND_WINDOW -> runConfiguredCommand("command_center_long_hold", "speak_full_briefing")
+            CommandModeController.State.EQ_SCROLL_MODE -> lockEqScrollMode()
         }
     }
 
     private fun enterCommandWindow() {
         savedCommandVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        commandMode = CommandMode.COMMAND_WINDOW
+        commandMode = CommandModeController.enterCommandWindow(commandMode)
         voiceAnnouncer.beginCommandSession()
         syncHeadsetVolumeReceiver()
         appendRaceLog("COMMAND MODE · IDLE → COMMAND_WINDOW · savedVolume=$savedCommandVolume")
@@ -777,7 +753,7 @@ class VerlynConnectionService : Service() {
     }
 
     private fun runConfiguredCommand(slot: String, defaultAction: String) {
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val prefs = preferences
         val action = prefs.getString(slot, defaultAction) ?: defaultAction
         appendRaceLog("COMMAND ACTION · $slot → $action")
         when (action) {
@@ -788,7 +764,7 @@ class VerlynConnectionService : Service() {
                 speakCommand(if (headset in 0..100) "Phone $phone percent, Headset $headset percent" else "Phone $phone percent, Headset battery unavailable")
             }
             "enter_eq_scroll" -> {
-                commandMode = CommandMode.EQ_SCROLL_MODE
+                commandMode = CommandModeController.enterEqScrollMode(commandMode)
                 appendRaceLog("COMMAND MODE · COMMAND_WINDOW → EQ_SCROLL_MODE")
                 speakCommand("EQ Mode")
             }
@@ -831,7 +807,7 @@ class VerlynConnectionService : Service() {
     private fun speakCommand(message: String) {
         commandSpeechPending = true
         main.removeCallbacks(commandWindowTimeout)
-        val retainFocus = commandMode != CommandMode.IDLE && !commandEqPreviewPending
+        val retainFocus = commandMode != CommandModeController.State.IDLE && !commandEqPreviewPending
         if (!voiceAnnouncer.speak(message, keepFocusAfter = retainFocus)) {
             commandSpeechPending = false
             resetCommandTimeout()
@@ -841,12 +817,12 @@ class VerlynConnectionService : Service() {
     private fun onCommandSpeechFinished() {
         if (!commandSpeechPending) return
         commandSpeechPending = false
-        if (commandMode == CommandMode.IDLE) return
-        if (commandMode == CommandMode.EQ_SCROLL_MODE && commandEqPreviewPending) {
+        if (commandMode == CommandModeController.State.IDLE) return
+        if (commandMode == CommandModeController.State.EQ_SCROLL_MODE && commandEqPreviewPending) {
             commandEqPreviewPending = false
             previewPauseTask?.let { main.removeCallbacks(it) }
             val task = Runnable {
-                if (commandMode == CommandMode.EQ_SCROLL_MODE) {
+                if (commandMode == CommandModeController.State.EQ_SCROLL_MODE) {
                     dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
                     appendRaceLog("EQ SCROLL · 4-second live preview complete")
                 }
@@ -859,11 +835,11 @@ class VerlynConnectionService : Service() {
 
     private fun resetCommandTimeout() {
         main.removeCallbacks(commandWindowTimeout)
-        if (commandMode != CommandMode.IDLE) main.postDelayed(commandWindowTimeout, 5_000L)
+        if (commandMode != CommandModeController.State.IDLE) main.postDelayed(commandWindowTimeout, 5_000L)
     }
 
     private fun onCommandWindowTimeout() {
-        if (commandMode == CommandMode.EQ_SCROLL_MODE) {
+        if (commandMode == CommandModeController.State.EQ_SCROLL_MODE) {
             lockEqScrollMode()
         } else {
             closeCommandMode("five-second inactivity timeout")
@@ -880,12 +856,12 @@ class VerlynConnectionService : Service() {
         commandSpeechPending = false
         commandEqPreviewPending = false
         val previous = commandMode
-        commandMode = CommandMode.IDLE
+        commandMode = CommandModeController.exit(commandMode)
         restoreCommandVolume()
         savedCommandVolume = -1
         voiceAnnouncer.endCommandSession()
         syncHeadsetVolumeReceiver()
-        if (previous != CommandMode.IDLE) appendRaceLog("COMMAND MODE · $previous → IDLE · $reason")
+        if (previous != CommandModeController.State.IDLE) appendRaceLog("COMMAND MODE · $previous → IDLE · $reason")
         if (!isJblA2dpRouteActive()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -893,7 +869,7 @@ class VerlynConnectionService : Service() {
     }
 
     private fun lockEqScrollMode() {
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val prefs = preferences
         val preset = prefs.getString("preset", "Flat") ?: "Flat"
         closeCommandMode("EQ preset locked")
         dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
@@ -901,8 +877,8 @@ class VerlynConnectionService : Service() {
     }
 
     private fun moveEqPreset(direction: Int) {
-        if (commandMode != CommandMode.EQ_SCROLL_MODE) return
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (commandMode != CommandModeController.State.EQ_SCROLL_MODE) return
+        val prefs = preferences
         val custom = (prefs.getString("saved_preset_names", "") ?: "").split("\n").filter { it.isNotBlank() }
         val names = (listOf("Flat", "Studio", "Bass", "Club", "Extreme Bass", "Vocal", "Jazz", "Podcast", "Gaming") + custom).distinct()
         val current = prefs.getString("preset", "Flat") ?: "Flat"
@@ -914,13 +890,13 @@ class VerlynConnectionService : Service() {
         reapplyAudioSettings()
         commandEqPreviewPending = true
         main.postDelayed({
-            if (commandMode == CommandMode.EQ_SCROLL_MODE) speakCommand(next)
+            if (commandMode == CommandModeController.State.EQ_SCROLL_MODE) speakCommand(next)
         }, 250L)
         appendRaceLog("EQ SCROLL · $current → $next · live preview requested")
     }
 
     private fun cyclePresetFromNotification() {
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val prefs = preferences
         val custom = (prefs.getString("saved_preset_names", "") ?: "").split("\n").filter { it.isNotBlank() }
         val names = (listOf("Flat", "Studio", "Bass", "Club", "Extreme Bass", "Vocal", "Jazz", "Podcast", "Gaming") + custom).distinct()
         val current = prefs.getString("preset", "Flat") ?: "Flat"
@@ -934,7 +910,7 @@ class VerlynConnectionService : Service() {
     }
 
     private fun restoreJblProfile() {
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val prefs = preferences
         val saved = prefs.getString("jbl_eq_gains", null) ?: return
         val gains = saved.split(",").mapNotNull { it.toFloatOrNull() }
         if (gains.size == 10) prefs.edit()
@@ -945,8 +921,8 @@ class VerlynConnectionService : Service() {
     }
 
     private fun cycleSleepTimer() {
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val steps = listOf(15, 30, 60, 0)
+        val prefs = preferences
+        val steps = listOf(15, 30, 45, 60, 0)
         val current = prefs.getInt("sleep_timer_minutes", 0)
         val next = steps[(steps.indexOf(current).coerceAtLeast(-1) + 1) % steps.size]
         prefs.edit().putInt("sleep_timer_minutes", next).apply()
@@ -955,38 +931,23 @@ class VerlynConnectionService : Service() {
     }
 
     private fun setSleepTimer(minutes: Int) {
-        sleepTimerTask?.let { main.removeCallbacks(it) }
-        sleepTimerTask = null
-        sleepTimerEndsAt = 0L
-        if (minutes <= 0) {
-            if (sleepTimerStartVolume > 0) setCommandVolume(sleepTimerStartVolume)
-            return
+        sleepTimerController.cancel(restoreVolume = sleepTimerController.isActive())
+        if (minutes > 0) {
+            sleepTimerController.schedule(
+                minutes,
+                audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            )
         }
-        sleepTimerStartVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        sleepTimerEndsAt = SystemClock.elapsedRealtime() + minutes * 60_000L
-        val task = object : Runnable {
-            override fun run() {
-                val remaining = sleepTimerEndsAt - SystemClock.elapsedRealtime()
-                if (remaining > 10_000L) {
-                    main.postDelayed(this, remaining - 10_000L)
-                } else if (remaining > 0L) {
-                    val elapsed = ((10_000L - remaining) / 1_000L).toInt().coerceIn(0, 10)
-                    setCommandVolume((sleepTimerStartVolume * (10 - elapsed) / 10f).toInt())
-                    main.postDelayed(this, 1_000L)
-                } else {
-                    dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
-                    main.postDelayed({
-                        setCommandVolume(sleepTimerStartVolume)
-                        sleepTimerEndsAt = 0L
-                        sleepTimerTask = null
-                        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("sleep_timer_minutes", 0).apply()
-                        sendSmartLog("Sleep timer completed · playback paused and volume restored")
-                    }, 350L)
-                }
-            }
-        }
-        sleepTimerTask = task
-        main.postDelayed(task, maxOf(1L, sleepTimerEndsAt - SystemClock.elapsedRealtime() - 10_000L))
+    }
+
+    private fun onSleepTimerCompleted() {
+        val restoreVolume = sleepTimerController.savedVolume()
+        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
+        main.postDelayed({
+            if (restoreVolume >= 0) setCommandVolume(restoreVolume)
+            preferences.edit().putInt("sleep_timer_minutes", 0).apply()
+            sendSmartLog("Sleep timer completed · playback paused after the 10-second fade")
+        }, 350L)
     }
 
     private fun setCommandVolume(value: Int) {
@@ -1120,7 +1081,7 @@ class VerlynConnectionService : Service() {
     }
 
     private fun syncPlaybackSessions(configs: List<AudioPlaybackConfiguration>) {
-        if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("session_compatibility", true)) {
+        if (!preferences.getBoolean("session_compatibility", true)) {
             activeAudioSessions.keys.toList().forEach { unbindAudioSession(it, "session compatibility disabled") }
             playbackSessionIds.clear()
             return
@@ -1149,7 +1110,7 @@ class VerlynConnectionService : Service() {
         if (sessionId <= 0) return
         val isOpen = action == AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION ||
             action == ACTION_AUDIO_SESSION_EVENT && intent.getBooleanExtra(EXTRA_SESSION_OPEN, false)
-        val sessionEnabled = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("session_compatibility", true)
+        val sessionEnabled = preferences.getBoolean("session_compatibility", true)
         if (!sessionEnabled && isOpen) return
         val key = (if (isOpen) "open" else "close") + ":" + sessionId + ":" + packageName
         val now = SystemClock.elapsedRealtime()
@@ -1173,7 +1134,7 @@ class VerlynConnectionService : Service() {
             VerlynAudioRuntime.get(this).detachSession(sessionId)
         }
         activeAudioSessions[sessionId] = normalized
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val prefs = preferences
         val assignedPreset = prefs.getString("auto_eq_rule:" + normalized, null)
             ?.takeIf { it.isNotBlank() && it != "Off" }
         val assignedProfile = assignedPreset?.let { resolvePresetProfile(prefs, it) }
@@ -1232,7 +1193,7 @@ class VerlynConnectionService : Service() {
     }
 
     private fun reapplyAudioSettings() {
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val prefs = preferences
         VerlynAudioRuntime.get(this).setEngineMode(prefs.getString("audio_engine_mode", "native") ?: "native")
         VerlynAudioRuntime.get(this).setMbcTuning(
             prefs.getFloat("mbc_bass_punch", 0f),
@@ -1293,7 +1254,6 @@ class VerlynConnectionService : Service() {
     override fun onDestroy() {
         stopped.set(true)
         main.removeCallbacksAndMessages(null)
-        sleepTimerTask?.let { main.removeCallbacks(it) }
         pingStopTask?.let { main.removeCallbacks(it) }
         pingAudioTrack?.let { runCatching { it.stop(); it.release() } }
         pingAudioTrack = null
@@ -1308,6 +1268,8 @@ class VerlynConnectionService : Service() {
         val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         runCatching { a2dpProxy?.let { manager.adapter?.closeProfileProxy(BluetoothProfile.A2DP, it) } }
         runCatching { headsetProxy?.let { manager.adapter?.closeProfileProxy(BluetoothProfile.HEADSET, it) } }
+        runCatching { sleepTimerController.cancel(restoreVolume = false) }
+        runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
         VerlynAudioRuntime.release()
         super.onDestroy()
     }
