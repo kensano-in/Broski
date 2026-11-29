@@ -13,6 +13,7 @@ import com.verlyn.audio.data.EqPreset
 import com.verlyn.audio.data.EqPresetStore
 import com.verlyn.audio.data.VerlynPreferences
 import com.verlyn.audio.smart.CommandModeController
+import com.verlyn.audio.smart.VerlynSmartButtonService
 import com.verlyn.audio.smart.VerlynTtsSpeaker
 import com.verlyn.audio.smart.VerlynVolumeChangeGuard
 

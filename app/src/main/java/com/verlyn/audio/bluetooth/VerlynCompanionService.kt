@@ -2,6 +2,8 @@
 
 package com.verlyn.audio.bluetooth
 
+import com.verlyn.audio.service.VerlynConnectionService
+
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.companion.AssociationInfo
