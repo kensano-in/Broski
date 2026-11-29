@@ -313,7 +313,7 @@ private fun EqualizerScreen(audioFlow: StateFlow<AudioUiState>, a: VerlynProUiAc
             EqSpline(gains = graphValues) { nodeIndex, value ->
                 val frequency = graphCenters.getOrElse(nodeIndex) { 1000 }
                 if (draft.isNotEmpty()) {
-                    val anchorIndex = EqBandProfile.nearestAnchorIndex(frequency, VerlynAudioEngine.BAND_FREQUENCIES)
+                    val anchorIndex = EqBandProfile.nearestAnchorIndex(frequency, VerlynAudioEngine.BAND_FREQUENCIES.map { it.toInt() }.toIntArray())
                     val gainIndex = EqBandProfile.clampIndex(anchorIndex, draft.size).let { if (it < 0) nodeIndex.coerceIn(0, draft.lastIndex) else it }
                     draft = draft.toMutableList().also { it[gainIndex] = value }
                     a.onGainChange(gainIndex, value)

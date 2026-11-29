@@ -10,7 +10,6 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,8 +42,10 @@ private val White = Color(0xFFF8FAFC)
 @Composable
 fun EqSpline(
     gains: List<Float>,
+    onPreview: (Int, Float) -> Unit = { _, _ -> },
     onChange: (Int, Float) -> Unit
 ) {
+    val preview by rememberUpdatedState(onPreview)
     val commit by rememberUpdatedState(onChange)
     val haptics = LocalHapticFeedback.current
     var draft by remember(gains.size) { mutableStateOf(gains.toList()) }
@@ -59,7 +60,6 @@ fun EqSpline(
     Box(Modifier.fillMaxWidth().height(218.dp)) {
         Canvas(
         Modifier.fillMaxWidth().height(218.dp).padding(horizontal = 8.dp)
-            .systemGestureExclusion()
             .pointerInput(gains.size) {
                 detectDragGestures(
                     onDragStart = { point ->
@@ -68,6 +68,7 @@ fun EqSpline(
                             activeGain = (12f - point.y / size.height * 24f).coerceIn(-12f, 12f)
                             lastHapticGain = activeGain
                             draft = draft.toMutableList().also { it[activeIndex] = activeGain }
+                            preview(activeIndex, activeGain)
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                     },
@@ -78,6 +79,7 @@ fun EqSpline(
                             val value = (12f - change.position.y / size.height * 24f).coerceIn(-12f, 12f)
                             activeGain = value
                             draft = draft.toMutableList().also { it[index] = value }
+                            preview(index, value)
                             if (abs(value - lastHapticGain) >= 1f) {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 lastHapticGain = value

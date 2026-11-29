@@ -13,6 +13,8 @@ import com.verlyn.audio.data.EqPresetStore
 import com.verlyn.audio.data.VerlynPreferences
 import com.verlyn.audio.service.VerlynConnectionService
 import com.verlyn.audio.smart.VerlynSmartButtonService
+import com.verlyn.audio.smart.VerlynVolumeChangeGuard
+import com.verlyn.audio.smart.VerlynVoiceInteractionService
 import com.verlyn.audio.smart.VerlynTtsSpeaker
 import com.verlyn.audio.ui.screens.VerlynPremiumApp
 import com.verlyn.audio.ui.state.VerlynProUiActions
@@ -1181,13 +1183,11 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("MissingPermission")
     private fun readNativeHeadsetBattery(device: BluetoothDevice) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !hasBluetoothConnectPermission()) return
-        val value = runCatching {
-            device.batteryLevel
-        }.getOrNull()
-        if (value != null && value in 0..100) {
+        if (!hasBluetoothConnectPermission()) return
+        val value = preferences.getInt("headset_battery_percent", -1)
+        if (value in 0..100) {
             serviceBatteryPercent = value
-            serviceBatterySource = "Android Bluetooth device metadata"
+            serviceBatterySource = "Android Bluetooth battery broadcast"
         }
     }
 
@@ -1368,7 +1368,7 @@ class MainActivity : ComponentActivity() {
             val serviceUuid = characteristic.service?.uuid
             val row = gattServices.flatMap { it.characteristics }
                 .firstOrNull { it.uuid == characteristic.uuid && it.serviceUuid == serviceUuid }
-            val hex = bytes.toHexString()
+            val hex = bytes.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
             val utf8 = bytes.toString(Charsets.UTF_8).replace(Regex("[\\p{Cntrl}&&[^\\r\\n\\t]]"), "�")
             if (row != null && status == BluetoothGatt.GATT_SUCCESS) {
                 row.valueHex = hex.ifBlank { "(empty)" }
@@ -2155,3 +2155,39 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+
+
+private fun serviceDisplayName(uuid: UUID): String = when (uuid) {
+    AirohaRaceServiceUuid -> "Airoha RACE"
+    GoogleFastPairServiceUuid -> "Google Fast Pair"
+    AmazonAmaServiceUuid -> "Amazon Alexa AMA"
+    DultServiceUuid -> "DULT Tracker"
+    UUID.fromString("00001800-0000-1000-8000-00805f9b34fb") -> "Generic Access"
+    UUID.fromString("00001801-0000-1000-8000-00805f9b34fb") -> "Generic Attribute"
+    UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb") -> "Device Information"
+    else -> "Vendor / Bluetooth service"
+}
+
+private fun propertyNames(properties: Int): List<String> = buildList {
+    if (properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) add("READ")
+    if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) add("WRITE")
+    if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) add("WRITE_NO_RESPONSE")
+    if (properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) add("NOTIFY")
+    if (properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) add("INDICATE")
+    if (isEmpty()) add("NO STANDARD PROPERTIES")
+}
+
+private fun ByteArray.toHexString(): String =
+    joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+
+private fun parseHex(source: String): ByteArray? {
+    val cleaned = source.replace(Regex("(?i)0x"), "").replace(Regex("[^0-9a-fA-F]"), "")
+    if (cleaned.isEmpty() || cleaned.length % 2 != 0) return null
+    return try {
+        ByteArray(cleaned.length / 2) { index ->
+            cleaned.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+        }
+    } catch (_: NumberFormatException) {
+        null
+    }
+}

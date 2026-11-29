@@ -221,15 +221,8 @@ class VerlynConnectionService : Service() {
                 // No automatic reconnect: Classic RFCOMM only opens on a user action.
             } },
             onPacket = { uuid, bytes -> publishPacket(uuid.toString(), bytes) },
-            onBattery = { levels ->
-                val level = levels.firstOrNull { it in 0..100 }
-                if (level != null) main.post {
-                    battery = level
-                    batterySource = "Fast Pair Battery Updated event"
-                    preferences.edit().putInt("headset_battery_percent", level).apply()
-                    publishState()
-                }
-            },
+            // Native Android Bluetooth battery broadcasts are the sole automatic battery source.
+            onBattery = { _ -> },
             onFastPairInfo = { info -> main.post {
                 info.firmwareVersion?.let { firmwareVersion = it }
                 info.modelId?.let { modelId = it }
@@ -473,19 +466,21 @@ class VerlynConnectionService : Service() {
             .putExtra(EXTRA_PACKET_HEX, hex))
     }
 
-    @SuppressLint("MissingPermission")
     private fun readNativeBattery(device: BluetoothDevice) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !hasBluetoothConnectPermission()) return
-        val value = runCatching { device.batteryLevel }.getOrNull()
-        if (value != null && value in 0..100 && batterySource != "Fast Pair Battery Updated event") {
+        val value = preferences.getInt("headset_battery_percent", -1)
+        if (value in 0..100) {
             battery = value
-            batterySource = "Android Bluetooth device metadata"
-            preferences.edit().putInt("headset_battery_percent", value).apply()
+            batterySource = "Android Bluetooth battery broadcast"
             publishState()
+        } else {
+            batterySource = "Waiting for Android Bluetooth battery broadcast"
         }
     }
 
     @SuppressLint("MissingPermission")
+    private fun findPairedJbl(adapter: android.bluetooth.BluetoothAdapter): BluetoothDevice? {
+        val bonded = adapter.bondedDevices
+        return bonded.firstOrNull { safeAddress(it).equals(PREFERRED_JBL_ADDRESS, true) }
             ?: bonded.firstOrNull { isJbl(safeName(it)) && !safeName(it).contains("-LE", true) }
     }
 
